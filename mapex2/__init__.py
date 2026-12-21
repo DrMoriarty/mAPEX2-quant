@@ -7,6 +7,7 @@ CLI:
 15-ступенчатой лестницы (тип каждого юнита-вёдра: голова/хвост экспертов,
 край/середина attention, shexp, embed) и оценку размера. См. AGENTS.md.
 """
+from .fallback import has_fallback, physical_type, tensor_bytes
 from .gguf_meta import GgufModel, TensorInfo, read_gguf_meta, quant_bytes
 from .groups import Classification, classify, group_of, SEVERITY_CHAIN
 from .tiers import (GB, N_TIERS, compute_anchors, ladder_targets,
@@ -14,10 +15,11 @@ from .tiers import (GB, N_TIERS, compute_anchors, ladder_targets,
 from .recipes import (Recipe, build_all_tiers, fit_recipe, recipe_to_dict,
                       rules_file, tensor_type_file)
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "GgufModel", "TensorInfo", "read_gguf_meta", "quant_bytes",
+    "has_fallback", "physical_type", "tensor_bytes",
     "Classification", "classify", "group_of", "SEVERITY_CHAIN",
     "GB", "N_TIERS", "compute_anchors", "ladder_targets",
     "model_type_bytes", "target_bytes", "tier_table",

@@ -19,6 +19,7 @@
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
+from .fallback import tensor_bytes
 from .gguf_meta import GgufModel, quant_bytes
 from .groups import (ATTN_BUCKETS, Classification, DEGRADE_PRIORITY,
                      EXPERT_BUCKETS, INVARIANT_PAIRS, SEVERITY_CHAIN,
@@ -116,8 +117,10 @@ class Recipe:
 
 
 def unit_type_bytes(cls: Classification, key: str, ggml_type: str) -> int:
-    """Байты вёдра key в типе ggml_type (по блочной структуре типа)."""
-    return sum(quant_bytes(t.n_elements, ggml_type)
+    """Байты вёдра key в типе ggml_type (по блочной структуре типа, с учётом
+    fallback'а llama-quantize — см. mapex2/fallback.py)."""
+    arch = cls.model.arch
+    return sum(tensor_bytes(arch, t.name, t.n_elements, ggml_type)
                for t in cls.buckets[key].tensors)
 
 
@@ -206,11 +209,18 @@ def fit_recipe(model: GgufModel, min_bytes: int, max_bytes: int,
         assignment = template_assignment(tier, cls.buckets)
     else:
         assignment = {k: MAX_TYPE for k in cls.buckets}
-    # шаблонный тип может отсутствовать в цепочке (равные байты) — ближайший
-    # разрешённый ранг не выше шаблонного
-    for key, ty in list(assignment.items()):
-        allowed = [t for t in chains[key] if _rank(t) <= _rank(ty)]
-        assignment[key] = allowed[-1] if allowed else chains[key][0]
+    # Шаблонный тип может отсутствовать в цепочке деградации: равнобайтные
+    # дубли (q4_k/iq4_nl) и типы глубже физического пола fallback'а (например
+    # iq1_s на down у Mellum физически лежит как iq4_nl). Запрошенный тип
+    # сохраняется (его физические байты уже в меню), позиция в цепочке
+    # определяется по байтам — ближайшая позиция пола.
+    def chain_pos(key: str, ty: str) -> int:
+        chain = chains[key]
+        if ty in chain:
+            return chain.index(ty)
+        b = menus[key][ty]
+        return min(range(len(chain)),
+                   key=lambda i: (abs(menus[key][chain[i]] - b), -i))
     if not _invariants_ok(assignment):
         raise ValueError("шаблон ступени нарушает инварианты")
 
@@ -222,7 +232,7 @@ def fit_recipe(model: GgufModel, min_bytes: int, max_bytes: int,
     def total_size() -> int:
         return fixed_bytes + sum(unit_bytes(k) for k in assignment)
 
-    pos = {k: chains[k].index(assignment[k]) for k in assignment}
+    pos = {k: chain_pos(k, assignment[k]) for k in assignment}
     size = total_size()
     priority = {k: i for i, k in enumerate(keys)}
     low_bar = round(tgt * (1.0 - DEFAULT_TOLERANCE))

@@ -14,7 +14,8 @@ q8_0», target_bytes = round(...).
 """
 from typing import List, Optional, Tuple
 
-from .gguf_meta import GgufModel, quant_bytes
+from .fallback import tensor_bytes
+from .gguf_meta import GgufModel
 from .groups import Classification
 
 GB = 2 ** 30
@@ -55,7 +56,8 @@ def model_type_bytes(model: GgufModel, ggml_type: str,
         if t.block in mtp or not t.quantizable:
             total += t.n_bytes
         else:
-            total += quant_bytes(t.n_elements, ggml_type)
+            # размер в целевом типе с учётом fallback'а llama-quantize
+            total += tensor_bytes(model.arch, t.name, t.n_elements, ggml_type)
     return total
 
 

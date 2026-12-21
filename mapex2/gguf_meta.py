@@ -63,9 +63,12 @@ GGML_QUANT_SIZES = {
     "mxfp4": (32, 17),
 }
 
-# Веса в этих типах квантуются (llama-quantize переводит их в один из
-# k-quant/i-quant типов); F32 — роутеры, нормы, ssm_conv1d, ssm_a/dt и т.п.
-QUANTIZABLE_SOURCE_TYPES = ("f16", "bf16")
+# Типы, НЕ являющиеся квантуемым весом: F32 — роутеры, нормы, ssm_conv1d,
+# ssm_a/dt и т.п., плюс целочисленные служебные. Всё прочее (f16, bf16 и
+# любые k/i-кванты) — квантуемый вес: размер в целевом типе считается по
+# n_elements и блочной структуре, исходный квант значения не имеет
+# (перезаквантизация уже квантизованного GGUF даёт тот же размер).
+NON_WEIGHT_TYPES = ("f32", "f64", "i8", "i16", "i32", "i64")
 
 BLK_RE = re.compile(r"blk\.(\d+)\.")
 
@@ -89,7 +92,7 @@ class TensorInfo:
 
     @property
     def quantizable(self) -> bool:
-        return self.ggml_type in QUANTIZABLE_SOURCE_TYPES
+        return self.ggml_type not in NON_WEIGHT_TYPES
 
     @property
     def block(self) -> Optional[int]:
