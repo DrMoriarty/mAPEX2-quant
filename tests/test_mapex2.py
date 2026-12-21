@@ -29,7 +29,7 @@ from mapex2 import (GB, N_TIERS, SEVERITY_CHAIN, classify, compute_anchors,
                     target_bytes, tensor_type_file)
 from mapex2.groups import (ATTN_BUCKETS, EXPERT_BUCKETS, INVARIANT_PAIRS,
                            SEVERITY_RANK)
-from mapex2.recipes import TIER_TEMPLATES, unit_menus
+from mapex2.recipes import TIER_TEMPLATES, template_assignment
 from mapex2.tiers import model_type_bytes
 
 import functools
@@ -123,21 +123,6 @@ def test_severity_chain_deliverable_order():
                               "iq4_xs", "iq3_s", "q3_k", "iq3_xxs", "q2_k",
                               "iq2_xs", "iq2_xxs", "iq1_m", "iq1_s"]
     assert SEVERITY_RANK["iq4_nl"] == SEVERITY_RANK["iq4_xs"] == SEVERITY_RANK["q4_k"]
-
-
-def test_degradation_chain_strict_size_steps():
-    model = _synthetic_model()
-    cls = classify(model)
-    menus = unit_menus(cls)
-    from mapex2.recipes import degradation_chain
-    ch = degradation_chain(menus["exps_gu:tail"])
-    assert ch[0] == "q8_0" and ch[-1] == "iq1_s"
-    assert all(menus["exps_gu:tail"][a] > menus["exps_gu:tail"][b]
-               for a, b in zip(ch, ch[1:]))
-    # q4_k и iq4_nl дают равные байты — в цепочке только один из них
-    q4k, iq4nl = menus["exps_gu:tail"]["q4_k"], menus["exps_gu:tail"]["iq4_nl"]
-    if q4k == iq4nl:
-        assert not ("q4_k" in ch and "iq4_nl" in ch)
 
 
 def test_all_tier_templates_defined():
@@ -275,35 +260,21 @@ def _check_invariants(recipe):
 
 
 @pytest.mark.parametrize("model_kind", ["mellum", "ornith"])
-def test_recipes_all_15_tiers_within_tolerance(model_kind):
+def test_recipes_all_15_tiers_exact_template(model_kind):
+    """Рецепт каждой ступени — точное совпадение с шаблоном (без подгонки)."""
     if model_kind == "mellum":
         model, cls = _mellum()
         lad = _ladder(MELLUM_LADDER)
-        mn, mx = lad["tiers"][-1]["target_bytes"], lad["tiers"][0]["target_bytes"]
     else:
         model, cls = _ornith()
         lad = _ladder(ORNITH_LADDER)
-        mn, mx = lad["tiers"][-1]["target_bytes"], lad["tiers"][0]["target_bytes"]
-    prev = None
+    mn, mx = lad["tiers"][-1]["target_bytes"], lad["tiers"][0]["target_bytes"]
     for t in lad["tiers"]:
         r = fit_recipe(model, mn, mx, tier=t["tier"], cls=cls)
         assert r.target == t["target_bytes"]
-        dev = (r.estimated_bytes - r.target) / r.target
-        assert abs(dev) <= 0.10, "tier %d: отклонение %+.2f%%" % (t["tier"], dev * 100)
+        assert r.assignment == template_assignment(t["tier"], list(cls.buckets)), \
+            "tier %d: раскладка не совпадает с шаблоном" % t["tier"]
         _check_invariants(r)
-        if prev is not None:
-            assert r.estimated_bytes < prev, "размеры ступеней не убывают"
-        prev = r.estimated_bytes
-
-
-def test_recipe_fits_arbitrary_target():
-    model = _synthetic_model(n_blocks=8, nextn=0)
-    cls = classify(model)
-    mn, mx = compute_anchors(model, cls)
-    r = fit_recipe(model, mn, mx, size_bytes=(mn + mx) // 2, cls=cls)
-    assert r.tier is None
-    assert abs(r.estimated_bytes - r.target) <= 0.10 * r.target
-    _check_invariants(r)
 
 
 def test_recipe_tier1_is_all_q8_0():

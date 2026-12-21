@@ -1,9 +1,9 @@
-"""Генерация рецепта ступени: шаблоны по тирам, подгонка под цель, эмиссия.
+"""Генерация рецепта ступени: шаблоны по тирам, эмиссия.
 
-Рецепт — тип каждого юнита-вёдра (см. groups.py). Стартовая раскладка берётся
-из шаблона ступени (AGENTS.md, «Шаблоны рецептов по тирам»), затем подгоняется
-под целевой размер ступени деградацией вёдер по severity-цепочке строгими
-шагами по размеру с инвариантами:
+Рецепт — тип каждого юнита-вёдра (см. groups.py). Раскладка вёдер — чистый
+шаблон ступени (AGENTS.md, «Шаблоны рецептов по тирам»), без подгонки под
+целевой размер: 15 ступеней сами держат рабочий диапазон размеров, target —
+справочная величина (валидация шкалы). Шаблоны соблюдают инварианты:
 
   attention ≥ эксперты   (ранг типа attn-юнитов <= рангу лучшего экспертного);
   edge ≥ mid, head ≥ tail (краевые/головные блоки не хуже остальных).
@@ -21,10 +21,9 @@ from typing import Dict, List, Optional
 
 from .fallback import tensor_bytes
 from .gguf_meta import GgufModel, quant_bytes
-from .groups import (ATTN_BUCKETS, Classification, DEGRADE_PRIORITY,
-                     EXPERT_BUCKETS, INVARIANT_PAIRS, SEVERITY_CHAIN,
-                     SEVERITY_RANK, classify)
-from .tiers import DEFAULT_TOLERANCE, GB, N_TIERS, target_bytes
+from .groups import (ATTN_BUCKETS, Classification, EXPERT_BUCKETS,
+                     INVARIANT_PAIRS, SEVERITY_RANK, classify)
+from .tiers import GB, N_TIERS, target_bytes
 
 MAX_TYPE = "q8_0"
 MIN_TYPE = "iq1_s"
@@ -124,29 +123,6 @@ def unit_type_bytes(cls: Classification, key: str, ggml_type: str) -> int:
                for t in cls.buckets[key].tensors)
 
 
-def unit_menus(cls: Classification) -> Dict[str, Dict[str, int]]:
-    """Вёдро -> {тип: байты} для всех типов severity-цепочки."""
-    menus = {}
-    for key, bucket in cls.buckets.items():
-        menus[key] = {ty: unit_type_bytes(cls, key, ty)
-                      for ty in SEVERITY_CHAIN}
-    return menus
-
-
-def degradation_chain(menu: Dict[str, int]) -> List[str]:
-    """Меню деградации вёдра: типы по severity, только шаги со СТРОГИМ
-    уменьшением размера (равные байты — например q4_k/iq4_nl — взаимно
-    пропускаются, остаётся идущий раньше по цепочке)."""
-    chain = []
-    for ty in SEVERITY_CHAIN:
-        if not chain:
-            chain.append(ty)
-            continue
-        if menu[ty] < menu[chain[-1]]:
-            chain.append(ty)
-    return chain
-
-
 def _rank(ty: str) -> int:
     return SEVERITY_RANK[ty]
 
@@ -177,110 +153,30 @@ def template_assignment(tier: int, keys: List[str]) -> Dict[str, str]:
     return out
 
 
-def fit_recipe(model: GgufModel, min_bytes: int, max_bytes: int,
-               tier: Optional[int] = None,
-               size_bytes: Optional[int] = None,
+def fit_recipe(model: GgufModel, min_bytes: int, max_bytes: int, tier: int,
                cls: Optional[Classification] = None) -> Recipe:
-    """Рецепт ступени: шаблон -> подгонка под target по severity-цепочке.
+    """Рецепт ступени: чистая шаблонная раскладка вёдер без подгонки.
 
-    target = target_bytes(tier) при заданном tier, иначе size_bytes (байты).
-    Деградация: пока размер выше цели, выбирается легальный (сохранный
-    инварианты) шаг по severity-цепочке одного вёдра со строгим изменением
-    размера; из шагов, не перелетающих ниже цели, берётся самый экономный по
-    байтам (при равенстве — по порядку деградации хвост→голова), иначе шаг с
-    минимальным недолётом. Если шаблон уже ниже цели более чем на допуск —
-    обратные шаги (утяжеление) тем же правилом. Допуск ±10% (DEFAULT_TOLERANCE).
+    15 ступеней сами держат рабочий диапазон размеров; target ступени —
+    только справочная информация и валидация шкалы, типы вёдер он не двигает.
     """
     if cls is None:
         cls = classify(model)
-    if tier is not None:
-        tgt = target_bytes(tier, min_bytes, max_bytes)
-    elif size_bytes is not None:
-        tgt = int(size_bytes)
-    else:
-        raise ValueError("нужен tier или size_bytes")
-
-    menus = unit_menus(cls)
-    chains = {key: degradation_chain(menus[key]) for key in cls.buckets}
-    keys = [k for k in DEGRADE_PRIORITY if k in cls.buckets]
-    keys += [k for k in cls.buckets if k not in keys]
-
-    if tier is not None:
-        assignment = template_assignment(tier, cls.buckets)
-    else:
-        assignment = {k: MAX_TYPE for k in cls.buckets}
-    # Шаблонный тип может отсутствовать в цепочке деградации: равнобайтные
-    # дубли (q4_k/iq4_nl) и типы глубже физического пола fallback'а (например
-    # iq1_s на down у Mellum физически лежит как iq4_nl). Запрошенный тип
-    # сохраняется (его физические байты уже в меню), позиция в цепочке
-    # определяется по байтам — ближайшая позиция пола.
-    def chain_pos(key: str, ty: str) -> int:
-        chain = chains[key]
-        if ty in chain:
-            return chain.index(ty)
-        b = menus[key][ty]
-        return min(range(len(chain)),
-                   key=lambda i: (abs(menus[key][chain[i]] - b), -i))
+    tgt = target_bytes(tier, min_bytes, max_bytes)
+    assignment = template_assignment(tier, list(cls.buckets))
     if not _invariants_ok(assignment):
         raise ValueError("шаблон ступени нарушает инварианты")
 
     fixed_bytes = sum(t.n_bytes for t in cls.fixed)
-
-    def unit_bytes(key: str) -> int:
-        return menus[key][assignment[key]]
-
-    def total_size() -> int:
-        return fixed_bytes + sum(unit_bytes(k) for k in assignment)
-
-    pos = {k: chain_pos(k, assignment[k]) for k in assignment}
-    size = total_size()
-    priority = {k: i for i, k in enumerate(keys)}
-    low_bar = round(tgt * (1.0 - DEFAULT_TOLERANCE))
-
-    seen = {frozenset(assignment.items())}
-    while size > tgt or size < low_bar:
-        downgrade = size > tgt
-        feasible = None      # min по ключу: max эффект, tie — порядок деградации
-        overshoot = None     # шаг с минимальным вылетом за границу
-        for key in keys:
-            step_pos = pos[key] + 1 if downgrade else pos[key] - 1
-            if not 0 <= step_pos < len(chains[key]):
-                continue
-            cand = chains[key][step_pos]
-            trial = dict(assignment)
-            trial[key] = cand
-            if not _invariants_ok(trial):
-                continue
-            new_size = size - unit_bytes(key) + menus[key][cand]
-            if downgrade:
-                ok_step, cand_key = new_size >= tgt, (-(size - new_size), -priority[key])
-            else:
-                ok_step, cand_key = new_size <= low_bar, (-new_size, -priority[key])
-            cand_key = cand_key + (key, cand, new_size)
-            if ok_step:
-                if feasible is None or cand_key[:2] < feasible[:2]:
-                    feasible = cand_key
-            elif overshoot is None or cand_key[:2] < overshoot[:2]:
-                overshoot = cand_key
-        step = feasible if feasible is not None else overshoot
-        if step is None:
-            break  # дальше по цепочкам идти некуда
-        _, _, key, cand, new_size = step
-        assignment[key] = cand
-        pos[key] = pos[key] + 1 if downgrade else pos[key] - 1
-        size = new_size
-        state = frozenset(assignment.items())
-        if state in seen:
-            break  # защита от осцилляции downgrade/upgrade
-        seen.add(state)
-
-    unit_bytes_map = {k: menus[k][assignment[k]] for k in assignment}
+    unit_bytes_map = {k: unit_type_bytes(cls, k, ty)
+                      for k, ty in assignment.items()}
     buckets = {k: [t.name for t in cls.buckets[k].tensors]
                for k in cls.buckets}
     return Recipe(tier=tier, min_bytes=min_bytes, max_bytes=max_bytes,
                   target=tgt, assignment=assignment,
                   unit_bytes=unit_bytes_map, fixed_bytes=fixed_bytes,
-                  estimated_bytes=size, buckets=buckets)
+                  estimated_bytes=fixed_bytes + sum(unit_bytes_map.values()),
+                  buckets=buckets)
 
 
 def build_all_tiers(model: GgufModel, min_bytes: int, max_bytes: int,
