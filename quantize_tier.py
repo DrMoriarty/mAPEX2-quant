@@ -114,6 +114,54 @@ def run_quantize(cmd: list, dry_run: bool):
     return None
 
 
+def prepare_recipe(model_path: str, tier: int):
+    """Рецепт ступени tier по метаданным GGUF: (model, cls, recipe).
+
+    Пакет mapex2 работает по одним только метаданным GGUF, исходный квант
+    файла роли не играет. Используется и пакетным скриптом batch_quantize.py.
+    """
+    model = read_gguf_meta(model_path)
+    cls = classify(model)
+    s_min, s_max = compute_anchors(model, cls)
+    recipe = fit_recipe(model, s_min, s_max, tier=tier, cls=cls)
+    return model, cls, recipe
+
+
+def quantize_with_recipe(recipe, model_path: str, out_path: str, quantizer: str,
+                         imatrix: str = None, dry_run: bool = False,
+                         label: str = None) -> str:
+    """Запуск llama-quantize по рецепту: временный tensor-type-file, команда,
+    прогон. Для --dry-run возвращает вывод llama-quantize, иначе None.
+
+    Отдельная функция — её же вызывает пакетный скрипт batch_quantize.py.
+    """
+    tier = recipe.tier
+    fd, typefile = tempfile.mkstemp(
+        prefix=("tier%d." % tier) if tier is not None else "tier.",
+        suffix=".tensor-types.txt")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(tensor_type_file(recipe))
+        cmd = [quantizer]
+        if dry_run:
+            cmd.append("--dry-run")
+        cmd += ["--tensor-type-file", typefile]
+        if imatrix is not None:
+            cmd += ["--imatrix", imatrix]
+        cmd += [model_path, out_path, BASE_TYPE]
+
+        name = label if label is not None else \
+            ("ступень %d" % tier if tier is not None else "рецепт")
+        print()
+        print("[%s] запуск: %s" % (name, " ".join(cmd)))
+        print("[%s] tensor-type-file: %s (%d тензоров)"
+              % (name, typefile, sum(len(v) for v in recipe.buckets.values())))
+        sys.stdout.flush()
+        return run_quantize(cmd, dry_run)
+    finally:
+        os.unlink(typefile)
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if not os.path.isfile(args.model):
@@ -123,14 +171,11 @@ def main(argv=None) -> int:
         sys.exit("ошибка: llama-quantize не найден: %s "
                  "(задайте --bin DIR)" % quantizer)
 
-    # Рецепт ступени: пакет mapex2 работает по одним только метаданным GGUF.
-    model = read_gguf_meta(args.model)
-    cls = classify(model)
-    s_min, s_max = compute_anchors(model, cls)
-    recipe = fit_recipe(model, s_min, s_max, tier=args.tier, cls=cls)
+    model, cls, recipe = prepare_recipe(args.model, args.tier)
 
     print("модель: %s" % args.model)
-    print("arch: %s, S_min %s ГиБ, S_max %s ГиБ" % (model.arch, _gb(s_min), _gb(s_max)))
+    print("arch: %s, S_min %s ГиБ, S_max %s ГиБ"
+          % (model.arch, _gb(recipe.min_bytes), _gb(recipe.max_bytes)))
     print("рецепт ступени %d: target %s ГиБ, оценка mapex2 %s ГиБ (%+.1f%%)"
           % (args.tier, _gb(recipe.target), _gb(recipe.estimated_bytes),
              recipe.delta_pct))
@@ -146,27 +191,9 @@ def main(argv=None) -> int:
         stem = re.sub(r"\.gguf$", "", args.model)
         out_path = "%s.t%d.gguf" % (stem, args.tier)
 
-    fd, typefile = tempfile.mkstemp(prefix="tier%d." % args.tier,
-                                    suffix=".tensor-types.txt")
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write(tensor_type_file(recipe))
-        cmd = [quantizer]
-        if args.dry_run:
-            cmd.append("--dry-run")
-        cmd += ["--tensor-type-file", typefile]
-        if args.imatrix is not None:
-            cmd += ["--imatrix", args.imatrix]
-        cmd += [args.model, out_path, BASE_TYPE]
-
-        print()
-        print("запуск: %s" % " ".join(cmd))
-        print("tensor-type-file: %s (%d тензоров)"
-              % (typefile, sum(len(v) for v in recipe.buckets.values())))
-        sys.stdout.flush()
-        captured = run_quantize(cmd, args.dry_run)
-    finally:
-        os.unlink(typefile)
+    captured = quantize_with_recipe(recipe, args.model, out_path, quantizer,
+                                    imatrix=args.imatrix,
+                                    dry_run=args.dry_run)
 
     if args.dry_run:
         m = QUANT_SIZE_RE.search(captured or "")
