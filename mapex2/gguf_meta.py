@@ -1,0 +1,205 @@
+"""Чтение метаданных GGUF-файла (без деквантизации) через пакет gguf.
+
+Из файла берутся только заголовок и таблица тензоров: имя тензора, число
+элементов, исходный GGML-тип и фактический размер данных в файле. Для оценки
+размера в произвольном квантованном типе используется блочная структура типа
+GGML_QUANT_SIZES (block_size, type_size):
+
+    bytes = ceil(n_elements / block_size) * type_size
+
+Пакет gguf опционален: если он не импортируется (нет numpy), используется
+встроенная копия таблицы GGML_QUANT_SIZES, а путь к gguf-py берётся из
+переменной окружения MAPEX2_GGUF_PY либо из стандартных расположений локальных
+чекаутов llama.cpp.
+"""
+import os
+import re
+import sys
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+GGUF_PY_PATH_ENV = "MAPEX2_GGUF_PY"
+
+# Локальные чекауты, где лежит gguf-py (используются только если пакет gguf
+# не установлен в окружении).
+_GGUF_PY_CANDIDATES = [
+    "/Users/vasi.makarov/pr/atomic-llama-cpp-turboquant/gguf-py",
+    "/Users/vasi.makarov/pr/llama.cpp/gguf-py",
+]
+
+# Встроенная копия gguf-py GGML_QUANT_SIZES: ggml-тип -> (block_size, type_size).
+GGML_QUANT_SIZES = {
+    "f32": (1, 4),
+    "f16": (1, 2),
+    "q4_0": (32, 18),
+    "q4_1": (32, 20),
+    "q5_0": (32, 22),
+    "q5_1": (32, 24),
+    "q8_0": (32, 34),
+    "q8_1": (32, 40),
+    "q2_k": (256, 84),
+    "q3_k": (256, 110),
+    "q4_k": (256, 144),
+    "q5_k": (256, 176),
+    "q6_k": (256, 210),
+    "q8_k": (256, 292),
+    "iq2_xxs": (256, 66),
+    "iq2_xs": (256, 74),
+    "iq3_xxs": (256, 98),
+    "iq1_s": (256, 50),
+    "iq4_nl": (32, 18),
+    "iq3_s": (256, 110),
+    "iq2_s": (256, 82),
+    "iq4_xs": (256, 136),
+    "i8": (1, 1),
+    "i16": (1, 2),
+    "i32": (1, 4),
+    "i64": (1, 8),
+    "f64": (1, 8),
+    "iq1_m": (256, 56),
+    "bf16": (1, 2),
+    "tq1_0": (256, 54),
+    "tq2_0": (256, 66),
+    "mxfp4": (32, 17),
+}
+
+# Веса в этих типах квантуются (llama-quantize переводит их в один из
+# k-quant/i-quant типов); F32 — роутеры, нормы, ssm_conv1d, ssm_a/dt и т.п.
+QUANTIZABLE_SOURCE_TYPES = ("f16", "bf16")
+
+BLK_RE = re.compile(r"blk\.(\d+)\.")
+
+
+def quant_bytes(n_elements: int, ggml_type: str) -> int:
+    """Размер тензора из n_elements в типе ggml_type по блочной структуре."""
+    try:
+        block_size, type_size = GGML_QUANT_SIZES[ggml_type]
+    except KeyError:
+        raise ValueError("неизвестный ggml-тип: %r" % ggml_type)
+    return -(-n_elements // block_size) * type_size
+
+
+@dataclass
+class TensorInfo:
+    name: str
+    ggml_type: str          # исходный тип, нижний регистр ("bf16", "f32", ...)
+    n_elements: int
+    n_bytes: int            # фактический размер данных в файле
+    shape: Tuple[int, ...] = ()
+
+    @property
+    def quantizable(self) -> bool:
+        return self.ggml_type in QUANTIZABLE_SOURCE_TYPES
+
+    @property
+    def block(self) -> Optional[int]:
+        mm = BLK_RE.match(self.name)
+        return int(mm.group(1)) if mm else None
+
+
+@dataclass
+class GgufModel:
+    path: str
+    arch: str
+    block_count: int                 # blk.N в файле, включая MTP-слой
+    nextn_layers: int                # <arch>.nextn_predict_layers (0 если нет)
+    tensors: List[TensorInfo]
+
+    @property
+    def base_block_count(self) -> int:
+        """Число «обычных» блоков без MTP/NextN-слоя."""
+        return self.block_count - self.nextn_layers
+
+    @property
+    def mtp_blocks(self) -> set:
+        """Блоки MTP/NextN — вне квантизации (BF16/F32, грузятся из базы)."""
+        return set(range(self.base_block_count, self.block_count))
+
+    def tensor(self, name: str) -> Optional[TensorInfo]:
+        for t in self.tensors:
+            if t.name == name:
+                return t
+        return None
+
+
+def _import_gguf():
+    try:
+        import gguf
+        return gguf
+    except ImportError:
+        pass
+    candidates = []
+    env = os.environ.get(GGUF_PY_PATH_ENV)
+    if env:
+        candidates.append(env)
+    candidates.extend(_GGUF_PY_CANDIDATES)
+    for p in candidates:
+        if os.path.isdir(p):
+            sys.path.insert(0, p)
+            try:
+                import gguf
+                return gguf
+            except ImportError:
+                sys.path.pop(0)
+    raise ImportError(
+        "пакет gguf недоступен: установите его (pip install gguf numpy) "
+        "или укажите %s=<путь к каталогу gguf-py>" % GGUF_PY_PATH_ENV)
+
+
+def _field_scalar(fields, key):
+    """Скалярное значение KV-поля GGUF (строка или число), None если нет."""
+    fl = fields.get(key)
+    if fl is None:
+        return None
+    try:
+        return fl.contents()
+    except Exception:
+        pass
+    # запасной разбор: данные скаляра — последняя part
+    part = fl.parts[-1]
+    if fl.types and "STRING" in str(fl.types[0]):
+        return bytes(bytearray(part)).decode("utf-8", "replace")
+    try:
+        return int(part[0])
+    except Exception:
+        return None
+
+
+def read_gguf_meta(path: str) -> GgufModel:
+    """Читает заголовок GGUF: arch, блоки, nextn и все тензоры.
+
+    Данные тензоров не читаются (mmap только заголовка) — работает на файлах
+    любого размера.
+    """
+    gguf = _import_gguf()
+    reader = gguf.GGUFReader(path)
+    fields = reader.fields
+
+    arch = _field_scalar(fields, "general.architecture")
+    if not arch or not isinstance(arch, str):
+        arch = "llama"
+
+    block_count = _field_scalar(fields, "%s.block_count" % arch)
+    block_count = int(block_count) if block_count is not None else 0
+    nextn = _field_scalar(fields, "%s.nextn_predict_layers" % arch)
+    nextn = int(nextn) if nextn is not None else 0
+    if block_count == 0:
+        # запасной путь: максимальный номер blk.N в файле
+        blocks = [int(m.group(1)) for m in (BLK_RE.match(str(t.name))
+                                            for t in reader.tensors) if m]
+        block_count = (max(blocks) + 1) if blocks else 0
+
+    tensors = []
+    for t in reader.tensors:
+        shape = tuple(int(d) for d in t.shape)
+        n_elements = int(t.n_elements)
+        tensors.append(TensorInfo(
+            name=str(t.name),
+            ggml_type=str(t.tensor_type).rsplit(".", 1)[-1].lower(),
+            n_elements=n_elements,
+            n_bytes=int(t.n_bytes),
+            shape=shape,
+        ))
+
+    return GgufModel(path=path, arch=arch, block_count=block_count,
+                     nextn_layers=nextn, tensors=tensors)
