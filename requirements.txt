@@ -1,0 +1,7 @@
+# Зависимости скриптов mAPEX2-quant (Python 3, без тяжёлых зависимостей).
+gguf
+
+# matplotlib нужен только для графика Size↔KLD в batch_quantize.py:
+#   pip install matplotlib
+# Без него quantize_tier.py и estimate_tier.py работают, а batch_quantize.py
+# просто пропускает построение графика (импорт ленивый, внутри build_plot).

@@ -67,13 +67,24 @@ attn-юнита ≤ рангу лучшего экспертного юнита)
 
 ## Установка и зависимости
 
-- Python 3; из пакетов: `gguf` (gguf-py — чтение метаданных и
-  `GGML_QUANT_SIZES`), `matplotlib` — только для графика Size↔KLD в
-  `batch_quantize.py`. Без тяжёлых зависимостей.
+- Python 3; базовые зависимости ставятся из `requirements.txt` в корне
+  репозитория: `gguf` (gguf-py — чтение метаданных и `GGML_QUANT_SIZES`).
+  Без тяжёлых зависимостей.
 
   ```sh
-  pip install gguf matplotlib
+  pip install -r requirements.txt
   ```
+
+- `matplotlib` — необязательная зависимость, только для графика Size↔KLD в
+  `batch_quantize.py` (в `requirements.txt` не входит, чтобы базовая
+  установка её не тянула):
+
+  ```sh
+  pip install matplotlib
+  ```
+
+  Без неё `quantize_tier.py` и `estimate_tier.py` работают, а
+  `batch_quantize.py` пропускает график с предупреждением в stderr.
 
 - Бинарники модифицированного llama.cpp:
   `/Users/vasi.makarov/pr/atomic-llama-cpp-turboquant/build/bin`
