@@ -6,11 +6,20 @@ per-tensor mix квантов по 15-ступенчатой шкале Tier. О
 аудитория — модели **26B и выше**; модель-пример Mellum2-12B важна как
 проверка переносимости, но не критична.
 
-Квантование выполняется модифицированным llama.cpp
-(`/Users/vasi.makarov/pr/atomic-llama-cpp-turboquant`) через
+Квантование выполняется модифицированным llama.cpp через
 `llama-quantize --tensor-type-file` — per-tensor типы одним итоговым GGUF
 из исходного BF16/F16/F32 файла. Рецепт ступени генерируется пакетом
 `mapex2/` по одним только метаданным GGUF — без деквантизации.
+
+Пути к llama-бинарникам и KLD-датасету не захардкожены:
+
+- каталог бинарников: флаг `--bin DIR` → переменная окружения
+  `MAPEX2_BIN_DIR` → поиск bare-имён `llama-quantize`/`llama-perplexity`
+  в PATH;
+- KLD-датасет (только в `batch_quantize.py`, только явно): флаг
+  `--dataset FILE` → переменная окружения `MAPEX2_DATASET` — дефолтного
+  пути нет, при `--kld` без того или другого скрипт отказывает до
+  запуска прогонов.
 
 ## Шкала tier (15 ступеней)
 
@@ -60,8 +69,8 @@ attn-юнита ≤ рангу лучшего экспертного юнита)
 «хвостов» (`exps_gu:tail` и т.д.) — так устроены все победители ступеней.
 
 Таблицы Δ (стоимости KLD по группам) — в референс-проектах:
-`/Users/vasi.makarov/pr/models/Ornith-1.5-35B-A3B/quant-ladder/reports/formula.md`
-и `/Users/vasi.makarov/pr/models/Mellum2-12B-A2.5B/quant-ladder/reports/formula-mellum.md`.
+`quant-ladder/reports/formula.md` (Ornith-1.5-35B-A3B) и
+`quant-ladder/reports/formula-mellum.md` (Mellum2-12B-A2.5B).
 Они **модельно-специфичны** и в v1 не используются для новых моделей.
 Полная методика — в `AGENTS.md` репозитория.
 
@@ -86,10 +95,10 @@ attn-юнита ≤ рангу лучшего экспертного юнита)
   Без неё `quantize_tier.py` и `estimate_tier.py` работают, а
   `batch_quantize.py` пропускает график с предупреждением в stderr.
 
-- Бинарники модифицированного llama.cpp:
-  `/Users/vasi.makarov/pr/atomic-llama-cpp-turboquant/build/bin`
-  (`llama-quantize`, `llama-perplexity`). Путь по умолчанию зашит в скрипты,
-  переопределяется флагом `--bin DIR`.
+- Бинарники модифицированного llama.cpp (`llama-quantize`,
+  `llama-perplexity`). Каталог задаётся флагом `--bin DIR`, переменной
+  окружения `MAPEX2_BIN_DIR` или поиском по PATH (приоритет:
+  флаг → env → PATH); без него скрипты отказывают с подсказкой.
 
 ## Использование
 
@@ -97,15 +106,12 @@ attn-юнита ≤ рангу лучшего экспертного юнита)
 
 ```sh
 # ступень 3 Ornith: exps q6_k, attn/embed q8_0 — imatrix не нужен
-python3 quantize_tier.py \
-    /Users/vasi.makarov/pr/models/Ornith-1.5-35B-A3B/Ornith-1.5-35B-BF16.gguf \
-    --tier 3
+python3 quantize_tier.py /path/to/Ornith-1.5-35B-BF16.gguf --tier 3
 
 # ступень 9 содержит iq-типы — обязателен --imatrix
-python3 quantize_tier.py \
-    /Users/vasi.makarov/pr/models/Ornith-1.5-35B-A3B/Ornith-1.5-35B-BF16.gguf \
+python3 quantize_tier.py /path/to/Ornith-1.5-35B-BF16.gguf \
     --tier 9 \
-    --imatrix /Users/vasi.makarov/pr/models/Ornith-1.5-35B-A3B/Ornith-1.5-35B-A3B-imatrix.gguf
+    --imatrix /path/to/Ornith-imatrix.gguf
 
 # только расчёт размера, без создания файла
 python3 quantize_tier.py ... --tier 5 --dry-run
@@ -113,7 +119,9 @@ python3 quantize_tier.py ... --tier 5 --dry-run
 
 Флаги: `--tier N` (1..15, обязателен), `--imatrix FILE`, `--output PATH`
 (по умолчанию `<модель>.t<N>.gguf` рядом с исходником), `--dry-run`,
-`--bin DIR`. Скрипт печатает рецепт ступени (вёдра и типы), запускает
+`--bin DIR` (каталог с `llama-quantize`; приоритет: флаг → env
+  `MAPEX2_BIN_DIR` → PATH). Скрипт печатает рецепт ступени (вёдра и типы),
+запускает
 `llama-quantize --tensor-type-file <tmp> [--imatrix <file>] <src> <out> q8_0`
 и в конце сверяет фактический размер с предсказанием mapex2.
 
@@ -131,15 +139,14 @@ python3 quantize_tier.py ... --tier 5 --dry-run
 вёдрам; `--min-bytes`/`--max-bytes` переопределяют якоря S_min/S_max.
 
 ```sh
-python3 estimate_tier.py \
-    /Users/vasi.makarov/pr/models/Mellum2-12B-A2.5B/Mellum2-12B-A2.5B-Thinking-bf16.gguf \
+python3 estimate_tier.py /path/to/Mellum2-12B-A2.5B-Thinking-bf16.gguf \
     --tier 7
 ```
 
 Пример вывода (Mellum2-12B, ступень 7):
 
 ```
-модель: /Users/vasi.makarov/pr/models/Mellum2-12B-A2.5B/Mellum2-12B-A2.5B-Thinking-bf16.gguf
+модель: /path/to/Mellum2-12B-A2.5B-Thinking-bf16.gguf
 arch: mellum, блоков: 28 (+0 MTP/NextN), тензоров: 339 (квантуется 198, вне квантизации 141)
 S_min (всё iq1_s): 3.490 ГиБ   S_max (всё q8_0): 12.034 ГиБ
 внимание: ffn_down_exps этой архитектуры квантизуется llama-quantize с fallback (q6_k→q8_0, q5_k→q5_1, q4_k→q5_0, q3_k/q2_k→q4_0, iq*→iq4_nl) — оценка учитывает физические типы
@@ -171,21 +178,21 @@ S_min (всё iq1_s): 3.490 ГиБ   S_max (всё q8_0): 12.034 ГиБ
 
 ```sh
 # вся лестница Mellum (1..15 по умолчанию) с imatrix и замером KLD
-python3 batch_quantize.py \
-    /Users/vasi.makarov/pr/models/Mellum2-12B-A2.5B/Mellum2-12B-A2.5B-Thinking-bf16.gguf \
+python3 batch_quantize.py /path/to/Mellum2-12B-A2.5B-Thinking-bf16.gguf \
     --from 1 --to 15 \
-    --imatrix /Users/vasi.makarov/pr/models/Mellum2-12B-A2.5B/Mellum2-12B-A2.5B-Thinking-imatrix.gguf \
-    --kld /Users/vasi.makarov/pr/models/Mellum2-12B-A2.5B/Mellum2-12B-A2.5B-base_logits.kld
+    --imatrix /path/to/Mellum2-12B-A2.5B-Thinking-imatrix.gguf \
+    --kld /path/to/Mellum2-12B-A2.5B-base_logits.kld \
+    --dataset /path/to/combined_all_micro-light.txt
 
 # пересобрать README.md и график готовой папки без квантизации
 python3 batch_quantize.py --out /path/to/Mellum2-12B-A2.5B-Thinking-tiers --readme-only
 ```
 
 Флаги: `--from N` / `--to N` (по умолчанию все 15), `--imatrix FILE`,
-`--kld BASE_LOGITS`, `--dataset FILE` (по умолчанию
-`/Users/vasi.makarov/pr/dataset/combined_all_micro-light.txt`), `--out DIR`
-(по умолчанию `<модель>-tiers` рядом с исходником), `--bin DIR`,
-`--readme-only`. Проверка imatrix выполняется для **всех** ступеней
+`--kld BASE_LOGITS`, `--dataset FILE` (датасет KLD-прогонов, задаётся
+только явно: флаг или env `MAPEX2_DATASET`, обязателен при `--kld`),
+`--out DIR` (по умолчанию `<модель>-tiers` рядом с исходником), `--bin DIR`
+(приоритет: флаг → env `MAPEX2_BIN_DIR` → PATH), `--readme-only`. Проверка imatrix выполняется для **всех** ступеней
 диапазона до запуска: если хоть одной нужен imatrix, а он не задан,
 отказывает весь запуск.
 
@@ -211,10 +218,10 @@ README.md целится в загрузку папки на HuggingFace: гра
 ## Замер KLD (единая методика)
 
 ```sh
-BIN=/Users/vasi.makarov/pr/atomic-llama-cpp-turboquant/build/bin
+BIN=$MAPEX2_BIN_DIR   # или явный путь к каталогу с llama.cpp-бинарниками
 $BIN/llama-perplexity \
     -m <tier-N.gguf> \
-    -f /Users/vasi.makarov/pr/dataset/combined_all_micro-light.txt \
+    -f <датасет> \
     --kl-divergence --kl-divergence-base <base_logits.kld> \
     -ngl 99 2>&1 | tee <log>
 ```

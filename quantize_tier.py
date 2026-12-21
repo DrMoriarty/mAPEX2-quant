@@ -24,6 +24,7 @@ iq1_m, iq1_s, а также q2_k по регламенту проекта), а -
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,7 +34,9 @@ from mapex2.groups import classify
 from mapex2.recipes import fit_recipe, tensor_type_file
 from mapex2.tiers import GB, N_TIERS, compute_anchors
 
-DEFAULT_BIN_DIR = "/Users/vasi.makarov/pr/atomic-llama-cpp-turboquant/build/bin"
+# Переменная окружения с каталогом llama-бинарников (приоритет ниже --bin,
+# выше PATH) — в стиле MAPEX2_GGUF_PY.
+BIN_DIR_ENV = "MAPEX2_BIN_DIR"
 
 # Базовый (позиционный) тип llama-quantize: всё, что не покрыто
 # tensor-type-file, деградирует в q8_0.
@@ -68,9 +71,40 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dry-run", action="store_true",
                     help="передать --dry-run в llama-quantize: только расчёт "
                          "размера, без создания файла")
-    ap.add_argument("--bin", default=DEFAULT_BIN_DIR,
-                    help="каталог с llama-quantize (по умолчанию %(default)s)")
+    ap.add_argument("--bin", default=None, metavar="DIR",
+                    help="каталог с llama-quantize (и llama-perplexity); "
+                         "по умолчанию берётся из переменной окружения %s, "
+                         "а если и она не задана — bare-имена бинарников "
+                         "ищутся в PATH" % BIN_DIR_ENV)
     return ap
+
+
+def resolve_binary(bin_dir, name: str) -> str:
+    """Путь к llama-бинарнику: --bin DIR → MAPEX2_BIN_DIR → PATH.
+
+    Если бинарник не найден — sys.exit с внятной ошибкой и подсказкой про
+    --bin DIR и переменную окружения.
+    """
+    if bin_dir is not None:
+        path = os.path.join(bin_dir, name)
+        if not os.path.isfile(path):
+            sys.exit("ошибка: %s не найден в каталоге %s (задан --bin); "
+                     "укажите каталог с бинарниками llama.cpp" % (name, bin_dir))
+        return path
+    env_dir = os.environ.get(BIN_DIR_ENV)
+    if env_dir:
+        path = os.path.join(env_dir, name)
+        if not os.path.isfile(path):
+            sys.exit("ошибка: %s не найден в каталоге %s (переменная %s); "
+                     "задайте --bin DIR или исправьте %s"
+                     % (name, env_dir, BIN_DIR_ENV, BIN_DIR_ENV))
+        return path
+    found = shutil.which(name)
+    if found:
+        return found
+    sys.exit("ошибка: %s не найден в PATH; задайте --bin DIR (каталог с "
+             "бинарниками llama.cpp) или переменную окружения %s"
+             % (name, BIN_DIR_ENV))
 
 
 def check_imatrix(recipe, imatrix_path: str) -> None:
@@ -166,10 +200,7 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if not os.path.isfile(args.model):
         sys.exit("ошибка: файл модели не найден: %s" % args.model)
-    quantizer = os.path.join(args.bin, "llama-quantize")
-    if not os.path.isfile(quantizer):
-        sys.exit("ошибка: llama-quantize не найден: %s "
-                 "(задайте --bin DIR)" % quantizer)
+    quantizer = resolve_binary(args.bin, "llama-quantize")
 
     model, cls, recipe = prepare_recipe(args.model, args.tier)
 

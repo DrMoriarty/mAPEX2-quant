@@ -28,8 +28,9 @@ README.md и график из уже существующей папки — н
 {"14": {"kld": 1.2345, "kld_unc": 0.0123}}).
 
 Замер KLD — по методике AGENTS.md (llama-perplexity --kl-divergence против
-base_logits.kld, датасет по умолчанию combined_all_micro-light.txt, -ngl 99,
-без -c). Микс подаётся с самого итогового файла ступени: он уже содержит все
+base_logits.kld, -ngl 99, без -c). Датасет задаётся только явно: --dataset
+FILE или переменная окружения MAPEX2_DATASET — при --kld без того или другого
+скрипт отказывает до запуска прогонов. Микс подаётся с самого итогового файла ступени: он уже содержит все
 тензоры в типах рецепта, поэтому такой прогон эквивалентен варианту
 ``-m <bf16> --tensor-variants <rules>`` (замеру микса из variant-файлов) и
 дополнительно учитывает фактические fallback-типы llama-quantize.
@@ -49,10 +50,12 @@ from mapex2.gguf_meta import read_gguf_meta
 from mapex2.groups import classify
 from mapex2.tiers import GB, N_TIERS
 
-from quantize_tier import (DEFAULT_BIN_DIR, check_imatrix, prepare_recipe,
-                           quantize_with_recipe)
+from quantize_tier import (check_imatrix, prepare_recipe, quantize_with_recipe,
+                           resolve_binary)
 
-DEFAULT_DATASET = "/Users/vasi.makarov/pr/dataset/combined_all_micro-light.txt"
+# Переменная окружения с датасетом для KLD-прогонов (приоритет ниже --dataset,
+# дефолтного пути нет) — в стиле MAPEX2_GGUF_PY.
+DATASET_ENV = "MAPEX2_DATASET"
 
 TIER_FILE_RE = re.compile(r"^(.*)-Tier(\d+)\.gguf$")
 
@@ -220,7 +223,9 @@ def build_readme(out_dir: str, stem: str, rows: list, png: str, args) -> None:
                  "шкале), пакет mapex2 + llama-quantize "
                  "(`--tensor-type-file`).%s"
                  % (" KLD измерен `llama-perplexity --kl-divergence` против "
-                    "`base_logits.kld`, датасет `%s`." % args.dataset
+                    "`base_logits.kld`" +
+                    (", датасет `%s`" % args.dataset
+                     if args.dataset else "") + "."
                     if have_kld else ""))
     lines.append("")
 
@@ -284,6 +289,8 @@ def readme_only_mode(args) -> int:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if args.dataset is None:
+        args.dataset = os.environ.get(DATASET_ENV)
     if args.readme_only:
         return readme_only_mode(args)
 
@@ -296,18 +303,17 @@ def main(argv=None) -> int:
                  % (args.from_tier, args.to_tier, N_TIERS))
     if args.kld is not None and not os.path.isfile(args.kld):
         sys.exit("ошибка: файл base_logits.kld не найден: %s" % args.kld)
-    if args.kld is None and args.dataset != DEFAULT_DATASET:
+    if args.kld is None and args.dataset is not None:
         print("предупреждение: --dataset задан, но KLD не измеряется "
               "(нет --kld)", file=sys.stderr)
+    if args.kld is not None and args.dataset is None:
+        sys.exit("ошибка: задан --kld, но датасет не задан: укажите "
+                 "--dataset FILE или переменную окружения %s"
+                 % DATASET_ENV)
 
-    quantizer = os.path.join(args.bin, "llama-quantize")
-    if not os.path.isfile(quantizer):
-        sys.exit("ошибка: llama-quantize не найден: %s "
-                 "(задайте --bin DIR)" % quantizer)
-    perplexity = os.path.join(args.bin, "llama-perplexity")
-    if args.kld is not None and not os.path.isfile(perplexity):
-        sys.exit("ошибка: llama-perplexity не найден: %s "
-                 "(задайте --bin DIR)" % perplexity)
+    quantizer = resolve_binary(args.bin, "llama-quantize")
+    perplexity = (resolve_binary(args.bin, "llama-perplexity")
+                  if args.kld is not None else None)
 
     stem = re.sub(r"\.gguf$", "", os.path.basename(args.model))
     if args.out is None:
@@ -440,14 +446,18 @@ def build_parser() -> argparse.ArgumentParser:
                     help="base_logits.kld для замера KLD каждой ступени "
                          "(llama-perplexity --kl-divergence); без него "
                          "колонка KLD в README не пишется")
-    ap.add_argument("--dataset", default=DEFAULT_DATASET, metavar="FILE",
-                    help="датасет для KLD-прогона (по умолчанию %(default)s)")
+    ap.add_argument("--dataset", default=None, metavar="FILE",
+                    help="датасет для KLD-прогонов; задаётся только явно: "
+                         "флагом или переменной окружения %s — обязателен "
+                         "при --kld" % DATASET_ENV)
     ap.add_argument("--out", default=None, metavar="DIR",
                     help="папка результата (по умолчанию <модель>-tiers "
                          "рядом с исходником)")
-    ap.add_argument("--bin", default=DEFAULT_BIN_DIR, metavar="DIR",
-                    help="каталог с llama-quantize / llama-perplexity "
-                         "(по умолчанию %(default)s)")
+    ap.add_argument("--bin", default=None, metavar="DIR",
+                    help="каталог с llama-quantize / llama-perplexity; "
+                         "по умолчанию берётся из переменной окружения "
+                         "MAPEX2_BIN_DIR, а если и она не задана — bare-имена "
+                         "бинарников ищутся в PATH")
     ap.add_argument("--readme-only", action="store_true",
                     help="не квантизовать: пересобрать README.md и график из "
                          "уже существующей папки (KLD берётся из kld.json)")
