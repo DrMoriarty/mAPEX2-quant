@@ -12,3 +12,5 @@
 .drcode/pending_notifications.json
 .drcode/goals/*.state.json
 .drcode/architecture/*.state.json
+__pycache__
+.venv
