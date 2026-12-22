@@ -345,10 +345,8 @@ def main(argv=None) -> int:
         label = "T%d" % tier
         out_file = os.path.join(args.out, "%s-Tier%d.gguf" % (stem, tier))
         print()
-        print("[%s] === %s: ступень %d, target %.3f ГиБ, оценка mapex2 %.3f "
-              "ГиБ (%+.1f%%) ==="
-              % (_now(), label, tier, recipe.target_gb, recipe.estimated_gb,
-                 recipe.delta_pct))
+        print("[%s] === %s: ступень %d, оценка mapex2 %.3f ГиБ ==="
+              % (_now(), label, tier, recipe.estimated_gb))
         sys.stdout.flush()
 
         if os.path.isfile(out_file) and os.path.getsize(out_file) > 0:

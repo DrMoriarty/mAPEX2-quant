@@ -2,8 +2,8 @@
 
 Рецепт — тип каждого юнита-вёдра (см. groups.py). Раскладка вёдер — чистый
 шаблон ступени (AGENTS.md, «Шаблоны рецептов по тирам»), без подгонки под
-целевой размер: 15 ступеней сами держат рабочий диапазон размеров, target —
-справочная величина (валидация шкалы). Шаблоны соблюдают инварианты:
+целевой размер: 15 ступеней сами держат рабочий диапазон размеров. Шаблоны
+соблюдают инварианты:
 
   attention ≥ эксперты   (ранг типа attn-юнитов <= рангу лучшего экспертного);
   edge ≥ mid, head ≥ tail (краевые/головные блоки не хуже остальных).
@@ -24,7 +24,7 @@ from .fallback import tensor_bytes
 from .gguf_meta import GgufModel, quant_bytes
 from .groups import (ATTN_BUCKETS, Classification, EXPERT_BUCKETS,
                      INVARIANT_PAIRS, SEVERITY_RANK, classify)
-from .tiers import GB, N_TIERS, target_bytes
+from .tiers import GB, N_TIERS
 
 MAX_TYPE = "q8_0"
 MIN_TYPE = "iq1_s"
@@ -96,7 +96,6 @@ class Recipe:
     tier: Optional[int]
     min_bytes: int                      # S_min: вся модель в iq1_s
     max_bytes: int                      # S_max: вся модель в q8_0
-    target: int                         # целевой размер ступени, байты
     assignment: Dict[str, str]          # ключ вёдра -> ggml-тип
     unit_bytes: Dict[str, int]          # ключ вёдра -> байты в назначенном типе
     fixed_bytes: int                    # F32/MTP/вне групп — постоянная часть
@@ -106,14 +105,6 @@ class Recipe:
     @property
     def estimated_gb(self) -> float:
         return self.estimated_bytes / GB
-
-    @property
-    def target_gb(self) -> float:
-        return self.target / GB
-
-    @property
-    def delta_pct(self) -> float:
-        return (self.estimated_bytes - self.target) / self.target * 100.0
 
 
 def unit_type_bytes(cls: Classification, key: str, ggml_type: str) -> int:
@@ -158,12 +149,11 @@ def fit_recipe(model: GgufModel, min_bytes: int, max_bytes: int, tier: int,
                cls: Optional[Classification] = None) -> Recipe:
     """Рецепт ступени: чистая шаблонная раскладка вёдер без подгонки.
 
-    15 ступеней сами держат рабочий диапазон размеров; target ступени —
-    только справочная информация и валидация шкалы, типы вёдер он не двигает.
+    15 ступеней сами держат рабочий диапазон размеров; предсказанный размер
+    рецепта — только оценка, типы вёдер она не двигает.
     """
     if cls is None:
         cls = classify(model)
-    tgt = target_bytes(tier, min_bytes, max_bytes)
     assignment = template_assignment(tier, list(cls.buckets))
     if not _invariants_ok(assignment):
         raise ValueError("шаблон ступени нарушает инварианты")
@@ -174,7 +164,7 @@ def fit_recipe(model: GgufModel, min_bytes: int, max_bytes: int, tier: int,
     buckets = {k: [t.name for t in cls.buckets[k].tensors]
                for k in cls.buckets}
     return Recipe(tier=tier, min_bytes=min_bytes, max_bytes=max_bytes,
-                  target=tgt, assignment=assignment,
+                  assignment=assignment,
                   unit_bytes=unit_bytes_map, fixed_bytes=fixed_bytes,
                   estimated_bytes=fixed_bytes + sum(unit_bytes_map.values()),
                   buckets=buckets)
@@ -231,11 +221,8 @@ def recipe_to_dict(recipe: Recipe) -> dict:
     """Recipe JSON (для отладки и запуска скриптов 1–3)."""
     return {
         "tier": recipe.tier,
-        "target_bytes": recipe.target,
-        "target_gb": round(recipe.target_gb, 4),
         "estimated_bytes": recipe.estimated_bytes,
         "estimated_gb": round(recipe.estimated_gb, 4),
-        "delta_pct": round(recipe.delta_pct, 3),
         "min_bytes": recipe.min_bytes,
         "max_bytes": recipe.max_bytes,
         "fixed_bytes": recipe.fixed_bytes,

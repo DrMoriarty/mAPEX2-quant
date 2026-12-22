@@ -207,9 +207,8 @@ def main(argv=None) -> int:
     print("модель: %s" % args.model)
     print("arch: %s, S_min %s ГиБ, S_max %s ГиБ"
           % (model.arch, _gb(recipe.min_bytes), _gb(recipe.max_bytes)))
-    print("рецепт ступени %d: target %s ГиБ, оценка mapex2 %s ГиБ (%+.1f%%)"
-          % (args.tier, _gb(recipe.target), _gb(recipe.estimated_bytes),
-             recipe.delta_pct))
+    print("рецепт ступени %d: оценка mapex2 %s ГиБ"
+          % (args.tier, _gb(recipe.estimated_bytes)))
     for key in sorted(recipe.assignment):
         print("  %-14s %-8s (%d тензоров)"
               % (key, recipe.assignment[key], len(recipe.buckets[key])))

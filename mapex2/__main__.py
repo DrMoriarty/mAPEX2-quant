@@ -1,7 +1,7 @@
 """CLI: python3 -m mapex2 <model.gguf> --tier N [--breakdown]
 
 По метаданным GGUF-файла выдаёт рецепт ступени N (тип каждого юнита-вёдра) и
-оценку размера, плюс таблицу целей всех 15 ступеней. Без деквантизации и без
+оценку размера. Без деквантизации и без
 запуска llama-quantize/llama-perplexity.
 """
 import argparse
@@ -12,7 +12,7 @@ from .gguf_meta import read_gguf_meta
 from .groups import classify
 from .recipes import (fit_recipe, recipe_to_dict,
                       rules_file, tensor_type_file)
-from .tiers import (GB, N_TIERS, compute_anchors, tier_table)
+from .tiers import GB, N_TIERS, compute_anchors
 
 
 def _gb(b):
@@ -28,9 +28,7 @@ def build_parser():
     ap.add_argument("--tier", type=int, required=True, choices=range(1, N_TIERS + 1),
                     help="ступень лестницы 1..15 (1 ~ всё q8_0, 15 ~ всё iq1_s)")
     ap.add_argument("--breakdown", action="store_true",
-                    help="подробная таблица: вёдра, группы, все 15 ступеней")
-    ap.add_argument("--p", type=float, default=2.0, dest="power",
-                    help="степень шкалы ступеней (по умолчанию 2.0)")
+                    help="подробная таблица: вёдра, группы")
     ap.add_argument("--min-bytes", type=int, default=None,
                     help="переопределить S_min (всё iq1_s), байты")
     ap.add_argument("--max-bytes", type=int, default=None,
@@ -67,18 +65,11 @@ def main(argv=None):
     print("S_min (всё iq1_s): %s ГиБ   S_max (всё q8_0): %s ГиБ" %
           (_gb(s_min), _gb(s_max)))
 
-    if args.breakdown:
-        print()
-        print("ступень  target, ГиБ")
-        for row in tier_table(s_min, s_max, args.power):
-            print("%6d  %10s" % (row["tier"], _gb(row["target_bytes"])))
-
     recipe = fit_recipe(model, s_min, s_max, tier=args.tier, cls=cls)
 
     print()
-    print("рецепт ступени %d: target %s ГиБ, оценка %s ГиБ (%+.1f%%)" %
-          (args.tier, _gb(recipe.target), _gb(recipe.estimated_bytes),
-           recipe.delta_pct))
+    print("рецепт ступени %d: оценка %s ГиБ" %
+          (args.tier, _gb(recipe.estimated_bytes)))
     print()
     print("%-14s %-8s %-9s %10s %8s" %
           ("вёдра", "группа", "тип", "байты", "тензоров"))

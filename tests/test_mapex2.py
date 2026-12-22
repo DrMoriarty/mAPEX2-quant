@@ -273,7 +273,6 @@ def test_recipes_all_15_tiers_exact_template(model_kind):
     mn, mx = lad["tiers"][-1]["target_bytes"], lad["tiers"][0]["target_bytes"]
     for t in lad["tiers"]:
         r = fit_recipe(model, mn, mx, tier=t["tier"], cls=cls)
-        assert r.target == t["target_bytes"]
         assert r.assignment == template_assignment(t["tier"], list(cls.buckets)), \
             "tier %d: раскладка не совпадает с шаблоном" % t["tier"]
         _check_invariants(r)
@@ -453,7 +452,7 @@ def test_recipe_to_dict_roundtrip():
     mn, mx = compute_anchors(model, cls)
     r = fit_recipe(model, mn, mx, tier=3, cls=cls)
     d = recipe_to_dict(r)
-    for k in ("tier", "target_bytes", "estimated_bytes", "assignment", "units"):
+    for k in ("tier", "estimated_bytes", "assignment", "units"):
         assert k in d
     assert d["tier"] == 3 and d["assignment"] == r.assignment
 

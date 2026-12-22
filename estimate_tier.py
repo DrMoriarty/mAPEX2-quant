@@ -11,9 +11,7 @@
 квант значения не имеет, деквантизация не нужна.
 
 Вывод в stdout — таблица:
-  * целевой размер ступени и допуск ±10%;
   * предсказанный финальный размер рецепта ступени (пакет mapex2);
-  * отклонение от target (и попал ли рецепт в допуск);
   * распределение байт по типам квантов (тип: байт, доля %);
   * распределение байт по группам тензоров attn/exps_gu/exps_d/shexp/embed/
     прочее (байт, доля %).
@@ -29,8 +27,7 @@ from mapex2.fallback import has_fallback, physical_type
 from mapex2.gguf_meta import read_gguf_meta, quant_bytes
 from mapex2.groups import GROUP_ORDER, classify
 from mapex2.recipes import fit_recipe
-from mapex2.tiers import (GB, DEFAULT_TOLERANCE, N_TIERS, compute_anchors,
-                          target_bytes)
+from mapex2.tiers import GB, N_TIERS, compute_anchors
 
 # Метки «прочего» — тензоры вне квантизации остаются в исходном типе файла.
 FIXED_GROUP_LABEL = "прочее"
@@ -107,11 +104,7 @@ def main(argv=None) -> int:
         s_max = args.max_bytes
     recipe = fit_recipe(model, s_min, s_max, tier=args.tier, cls=cls)
 
-    tgt = target_bytes(args.tier, s_min, s_max)
-    low = tgt * (1.0 - DEFAULT_TOLERANCE)
-    high = tgt * (1.0 + DEFAULT_TOLERANCE)
     est = recipe.estimated_bytes
-    in_tol = low <= est <= high
 
     quantized = sum(len(b.tensors) for b in cls.buckets.values())
     print("модель: %s" % args.model)
@@ -127,11 +120,7 @@ def main(argv=None) -> int:
               "q3_k/q2_k→q4_0, iq*→iq4_nl) — оценка учитывает физические типы")
     print()
     print("ступень %d" % args.tier)
-    print("  целевой размер:         %s ГиБ" % _gb(tgt))
-    print("  допуск ±10%%:             %s .. %s ГиБ" % (_gb(low), _gb(high)))
     print("  предсказанный размер:   %s ГиБ" % _gb(est))
-    print("  отклонение от target:   %+.2f%% (%s)"
-          % (recipe.delta_pct, "в допуске" if in_tol else "ВНЕ допуска"))
 
     # ------------------------------------------------ распределение по типам --
     print()
