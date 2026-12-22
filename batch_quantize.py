@@ -172,11 +172,8 @@ def build_plot(out_dir: str, rows: list) -> str:
     fig, ax = plt.subplots(figsize=(7, 5))
     ax.plot(xs, ys, "-", color="#4477aa", zorder=2)
     ax.scatter(xs, ys, s=45, color="#4477aa", zorder=3)
-    for x, y, unc, tier in pts:
-        label = "T%d" % tier
-        if unc:
-            label += "\n%.4g ± %.2g" % (y, unc)
-        ax.annotate(label, (x, y), textcoords="offset points",
+    for x, y, _unc, tier in pts:
+        ax.annotate("T%d" % tier, (x, y), textcoords="offset points",
                     xytext=(8, 6), fontsize=9)
     ax.set_xlabel("размер файла, ГиБ")
     ax.set_ylabel("KLD (Mean KLD)")
