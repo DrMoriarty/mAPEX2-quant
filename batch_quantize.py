@@ -22,8 +22,11 @@
 Идемпотентность: прогоны длинные (десятки минут на ступень для 12B), поэтому
 повторный запуск досчитывает недостающее — уже существующий tier-файл не
 переквантизуется, ступень с готовым KLD в kld.json (или Mean KLD в логе) не
-прогоняется повторно. Режим --readme-only вообще не квантизует: он пересобирает
-README.md и график из уже существующей папки — например, чтобы дополнить KLD
+прогоняется повторно. Исключение: если tier-файл был пересоздан в ЭТОМ
+запуске (файла не было на диске), его KLD при заданном --kld пересчитывается
+всегда — прежнее значение из kld.json (относившееся к удалённому файлу)
+игнорируется и перезаписывается новым прогоном. Режим --readme-only вообще
+не квантизует: он пересобирает README.md и график из уже существующей папки — например, чтобы дополнить KLD
 после ручного прогона (значения подкладываются в kld.json: {"14": 1.2345} или
 {"14": {"kld": 1.2345, "kld_unc": 0.0123}}).
 
@@ -349,10 +352,12 @@ def main(argv=None) -> int:
               % (_now(), label, tier, recipe.estimated_gb))
         sys.stdout.flush()
 
+        regenerated = False
         if os.path.isfile(out_file) and os.path.getsize(out_file) > 0:
             print("[%s] файл уже готов, пропуск квантизации: %s"
                   % (label, out_file))
         else:
+            regenerated = True
             try:
                 quantize_with_recipe(recipe, args.model, out_file, quantizer,
                                      imatrix=args.imatrix, label=label)
@@ -374,7 +379,15 @@ def main(argv=None) -> int:
             continue
         entry = kld_doc.get(str(tier))
         kld, kld_unc = kld_value(entry)
-        if kld is None:
+        if regenerated:
+            # Файл ступени пересоздан в этом запуске: прежние значения
+            # (kld.json, старый лог) относятся к удалённому файлу — не годятся.
+            if kld is not None:
+                print("предупреждение: %s пересоздан, прежнее KLD из kld.json "
+                      "игнорируется, будет новый прогон"
+                      % os.path.basename(out_file), file=sys.stderr)
+            kld = kld_unc = None
+        elif kld is None:
             log_path = os.path.join(logs_dir, "Tier%d.kld.log" % tier)
             kld, kld_unc, _ = parse_kld_log(log_path) if os.path.isfile(
                 log_path) else (None, None, None)
@@ -389,6 +402,11 @@ def main(argv=None) -> int:
                     rec["kld_unc"] = kld_unc
                 kld_doc[str(tier)] = rec
                 save_kld(kld_path, kld_doc)
+            elif regenerated:
+                # Прогон не удался: устаревшую запись оставлять нельзя,
+                # иначе README покажет KLD от старого файла.
+                if kld_doc.pop(str(tier), None) is not None:
+                    save_kld(kld_path, kld_doc)
         if kld is not None:
             msg = "[%s] KLD: %.4f" % (label, kld)
             if kld_unc is not None:
