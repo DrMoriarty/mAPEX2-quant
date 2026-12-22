@@ -75,6 +75,7 @@ def _synthetic_model(n_blocks=40, nextn=0, arch="testmoe"):
                                   n_bytes=n * 2 if ty == "bf16" else n * 4))
     for b in range(n_blocks):
         add("blk.%d.attn_q.weight" % b, "bf16", 2048 * 2048)
+        add("blk.%d.attn_output.weight" % b, "bf16", 2048 * 2048)
         add("blk.%d.attn_norm.weight" % b, "f32", 2048)
         add("blk.%d.ffn_gate_inp.weight" % b, "f32", 2048 * 8)
         add("blk.%d.ffn_gate_exps.weight" % b, "bf16", 2048 * 768)
@@ -118,6 +119,61 @@ def test_mtp_layers_excluded():
     cls = classify(model)
     all_bucket_tensors = {t.name for b in cls.buckets.values() for t in b.tensors}
     assert not any(name.startswith("blk.40.") for name in all_bucket_tensors)
+
+
+def test_tensor_type_file_anchors_and_pins_mtp():
+    """Имена в tensor-type-file экранированы и анкорены (^...$): строки
+    рецепта не совпадают regex_search'ом с чужими тензорами (регрессия:
+    «output.weight=iq1_s» embed-вёдра подстрочно совпадала с MTP-тензором
+    «blk.40.attn_output.weight» и навязывала ему iq1_s, требующий imatrix —
+    Tier 15 падал). Квантуемые тензоры MTP-блока закреплены в файле со
+    своим исходным типом (иначе позиционный q8_0 деградировал бы их).
+    """
+    import re
+    model = _synthetic_model(n_blocks=41, nextn=1)
+    cls = classify(model)
+    mn, mx = compute_anchors(model, cls)
+    r = fit_recipe(model, mn, mx, tier=15, cls=cls)
+    entries = {}
+    for line in tensor_type_file(r).strip().splitlines():
+        pat, ty = line.split("=", 1)
+        entries[pat] = ty
+        # (а) никакая строка не матчится re.search'ом с MTP-тензором,
+        # кроме его собственной закреплённой строки (исходный тип)
+        if re.search(pat, "blk.40.attn_output.weight"):
+            assert ty == "bf16", line
+    # (б) каждый MTP-тензор: квантуемый — ровно одна строка с исходным
+    # типом; f32 (не квантизуется) — строк нет
+    for t in model.tensors:
+        if not t.name.startswith("blk.40."):
+            continue
+        hit = [ty for pat, ty in entries.items()
+               if re.fullmatch(pat, t.name)]
+        if t.quantizable:
+            assert hit == [t.ggml_type], (t.name, hit)
+        else:
+            assert not hit, (t.name, hit)
+
+
+def test_rules_file_anchored_generic_patterns():
+    """Generic-паттерны rules-файла анкорены: embed-тело
+    «(?:token_embd|output)\.weight» не матчится подстрочно с
+    attn_output-тензором вне рецепта."""
+    import re
+    model = _synthetic_model(n_blocks=41, nextn=1)
+    cls = classify(model)
+    mn, mx = compute_anchors(model, cls)
+    r = fit_recipe(model, mn, mx, tier=15, cls=cls)
+    rules = []
+    for line in rules_file(r, "/store").strip().splitlines():
+        pat, path = line.split()
+        rules.append((re.compile(pat), path.rsplit("/", 1)[-1][:-5]))
+    for victim in ("blk.40.attn_output.weight", "blk.7.attn_output.weight"):
+        hits = [t for rx, t in rules if rx.search(victim)]
+        if victim.startswith("blk.40."):
+            assert hits == []  # MTP-тензор вне рецепта: не матчится ничем
+        else:
+            assert hits == [r.assignment["attn:mid"]], (victim, hits)
 
 
 def test_severity_chain_deliverable_order():
@@ -408,6 +464,7 @@ def test_recipe_size_estimation_matches_sum():
 # ---------------------------------------------------------------- эмиссия ----
 
 def test_tensor_type_file_lines():
+    import re
     model = _synthetic_model(n_blocks=8)
     cls = classify(model)
     mn, mx = compute_anchors(model, cls)
@@ -416,9 +473,12 @@ def test_tensor_type_file_lines():
     quantized = {t.name for b in cls.buckets.values() for t in b.tensors}
     seen = {}
     for line in lines:
-        name, ty = line.split("=")
-        assert name in quantized
-        seen[name] = ty
+        pat, ty = line.split("=", 1)
+        m = re.fullmatch(r"\^(.+)\$", pat)
+        assert m, "имя не анкорено: %r" % pat
+        cand = [n for n in quantized if re.escape(n) == m.group(1)]
+        assert len(cand) == 1, "имя не совпадает с тензором: %r" % pat
+        seen[cand[0]] = ty
     assert set(seen) == quantized
     for key, ty in r.assignment.items():
         for name in r.buckets[key]:

@@ -12,10 +12,13 @@
 деквантизации и без запуска llama-quantize.
 
 Эмиссия: recipe JSON, tensor-type-file для `llama-quantize --tensor-type-file`
-(строки ``tensor_name=ggml_type``) и rules-файл для
+(строки ``^tensor_name$=ggml_type`` — имена экранированы и анкорены, т.к.
+инструмент сопоставляет их regex_search'ом подстрочно) и rules-файл для
 `llama-perplexity --tensor-variants` (строки ``паттерн gguf-файл``; первый
-совпавший паттерн выигрывает — более специфичные head/edge идут первыми).
+совпавший паттерн выигрывает — более специфичные head/edge идут первыми,
+паттерны тоже анкорены).
 """
+import re
 import sys
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -101,6 +104,7 @@ class Recipe:
     fixed_bytes: int                    # F32/MTP/вне групп — постоянная часть
     estimated_bytes: int
     buckets: Dict[str, List[str]] = field(default_factory=list)  # key->имена
+    pinned: Dict[str, str] = field(default_factory=dict)  # имя->исходный тип
 
     @property
     def estimated_gb(self) -> float:
@@ -159,6 +163,11 @@ def fit_recipe(model: GgufModel, min_bytes: int, max_bytes: int, tier: int,
         raise ValueError("шаблон ступени нарушает инварианты")
 
     fixed_bytes = sum(t.n_bytes for t in cls.fixed)
+    # Закрепление исходного типа: квантуемые тензоры вне вёдер (MTP/NextN,
+    # вне групп) остаются в типе исходного файла (AGENTS.md: «MTP/NextN-слой
+    # не квантуется»); попадают в tensor-type_file явно — иначе позиционный
+    # q8_0 деградировал бы их (fixed_bytes уже учтён по фактическим байтам).
+    pinned = {t.name: t.ggml_type for t in cls.fixed if t.quantizable}
     unit_bytes_map = {k: unit_type_bytes(cls, k, ty)
                       for k, ty in assignment.items()}
     buckets = {k: [t.name for t in cls.buckets[k].tensors]
@@ -167,7 +176,7 @@ def fit_recipe(model: GgufModel, min_bytes: int, max_bytes: int, tier: int,
                   assignment=assignment,
                   unit_bytes=unit_bytes_map, fixed_bytes=fixed_bytes,
                   estimated_bytes=fixed_bytes + sum(unit_bytes_map.values()),
-                  buckets=buckets)
+                  buckets=buckets, pinned=pinned)
 
 
 def _diff_buckets(a: Recipe, b: Recipe) -> List[str]:
@@ -226,6 +235,7 @@ def recipe_to_dict(recipe: Recipe) -> dict:
         "min_bytes": recipe.min_bytes,
         "max_bytes": recipe.max_bytes,
         "fixed_bytes": recipe.fixed_bytes,
+        "pinned": dict(recipe.pinned),
         "assignment": dict(recipe.assignment),
         "units": [
             {"bucket": key, "type": recipe.assignment[key],
@@ -235,26 +245,53 @@ def recipe_to_dict(recipe: Recipe) -> dict:
     }
 
 
+def _anchored(name: str) -> str:
+    """Экранированное и анкоренное имя тензора: ``^<имя>$``.
+
+    llama-quantize сопоставляет строки tensor-type-file через
+    ``std::regex_search`` — подстрочный неанкоренный поиск, первый паттерн
+    выигрывает. Без экранирования/якорей строка «output.weight=iq1_s»
+    подстрочно совпадает, например, с «blk.40.attn_output.weight»
+    (MTP-слой) и навязывает ему тип рецепта.
+    """
+    return "^%s$" % re.escape(name)
+
+
 def tensor_type_file(recipe: Recipe) -> str:
     """Содержимое tensor-type-file для `llama-quantize --tensor-type-file`:
-    строки ``tensor_name=ggml_type``."""
+    строки ``^tensor_name$=ggml_type`` (имя экранировано и анкорено —
+    совпадает только с самим собой, см. _anchored).
+
+    Помимо вёдер рецепта выписываются закреплённые тензоры recipe.pinned
+    (квантуемые тензоры вне вёдер — MTP/NextN-слой и прочие вне групп) со
+    своими исходными ggml-типами: не покрытый файлом тензор llama-quantize
+    деградировал бы в позиционный q8_0. Тензоры f32/прочих NON_WEIGHT_TYPES
+    не квантизуются — строк для них не нужно.
+    """
     lines = []
+    for name, ty in sorted(recipe.pinned.items()):
+        lines.append("%s=%s" % (_anchored(name), ty))
     for key in sorted(recipe.buckets):
         ty = recipe.assignment[key]
         for name in sorted(recipe.buckets[key]):
-            lines.append("%s=%s" % (name, ty))
+            lines.append("%s=%s" % (_anchored(name), ty))
     return "\n".join(lines) + "\n"
 
 
 def _block_pattern(blocks, body: str) -> str:
-    return r"blk\.(?:%s)\.%s" % ("|".join(str(b) for b in sorted(blocks)), body)
+    return r"^blk\.(?:%s)\.%s$" % ("|".join(str(b) for b in sorted(blocks)), body)
 
 
 def rules_file(recipe: Recipe, variants_dir: str = ".") -> str:
-    """Содержимое rules-файла для `llama-perplexity --tensor-variants`:
+    r"""Содержимое rules-файла для `llama-perplexity --tensor-variants`:
     строки ``паттерн gguf-файл``; первый совпавший паттерн выигрывает, поэтому
-    сначала идут специфичные head/edge-вёдра, затем общие tail/mid."""
-    import re
+    сначала идут специфичные head/edge-вёдра, затем общие tail/mid. Паттерны
+    анкорены (^...$) и перечисляют блоки вёдра явно: сопоставление у
+    инструмента подстрочное (regex_search) — без якорей generic-тело
+    «(?:token_embd|output)\.weight» embed-вёдра подстрочно совпало бы с
+    attn_output-тензором вне рецепта, а «blk\.\d+» захватило бы MTP-блок
+    (вне квантизации).
+    """
     blk_re = re.compile(r"blk\.(\d+)\.")
 
     def blocks_of(key: str) -> List[int]:
@@ -269,9 +306,9 @@ def rules_file(recipe: Recipe, variants_dir: str = ".") -> str:
         if key.endswith(":head") or key == "attn:edge":
             specific.append((_block_pattern(blocks, body), ty))
         elif blocks:
-            generic.append((r"blk\.\d+\." + body, ty))
+            generic.append((_block_pattern(blocks, body), ty))
         else:
-            generic.append((body, ty))
+            generic.append(("^%s$" % body, ty))
     lines = []
     for pat, ty in specific + generic:
         lines.append("%s %s/%s.gguf" % (pat, variants_dir.rstrip("/"), ty))
