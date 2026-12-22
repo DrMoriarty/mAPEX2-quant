@@ -298,6 +298,10 @@ def build_plot(out_dir: str, rows: list, std_rows: list = None) -> str:
     всегда bf16 (константа по ступеням), у std-квантов llama.cpp MTP
     квантуется вместе с моделью. Графа «размер, ГиБ» в README.md при этом
     показывает фактический размер файла (для скачивания).
+
+    При двух сериях подписи разводятся по разные стороны точки: mAPEX2 —
+    слева-снизу, std-квант — справа-сверху (иначе они наслаиваются); у
+    одиночной серии подписи справа-сверху, как раньше.
     """
     std_rows = std_rows or []
     series = []  # (цвет, легенда, [(x, y, подпись)] по возрастанию x)
@@ -320,14 +324,22 @@ def build_plot(out_dir: str, rows: list, std_rows: list = None) -> str:
               file=sys.stderr)
         return None
     fig, ax = plt.subplots(figsize=(7, 5))
-    for color, legend, pts in series:
+    # якорь подписи: при двух сериях разводим по разные стороны точки,
+    # чтобы подписи mAPEX2 и std-квантов не наслаивались друг на друга
+    for i, (color, legend, pts) in enumerate(series):
+        if len(series) > 1 and i == 0:
+            # mAPEX2-ступени: текст слева-снизу от точки
+            xytext, ha, va = (-8, -6), "right", "top"
+        else:
+            # std-квант и одиночная серия: текст справа-сверху от точки
+            xytext, ha, va = (8, 6), "left", "bottom"
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
         ax.plot(xs, ys, "-", color=color, zorder=2, label=legend)
         ax.scatter(xs, ys, s=45, color=color, zorder=3)
         for x, y, text in pts:
             ax.annotate(text, (x, y), textcoords="offset points",
-                        xytext=(8, 6), fontsize=9)
+                        xytext=xytext, ha=ha, va=va, fontsize=9)
     if len(series) > 1:
         ax.legend(loc="best")
     ax.set_xlabel("размер без MTP-слоёв, ГиБ")
