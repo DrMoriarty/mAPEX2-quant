@@ -3,6 +3,7 @@
 
 Использование:
     python3 batch_quantize.py <model.gguf> [--from N] [--to N]
+                              [--std-quants [Q8_0,Q4_K_M,...]]
                               [--imatrix FILE] [--kld base_logits.kld]
                               [--dataset FILE] [--out DIR] [--bin DIR]
     python3 batch_quantize.py [--out DIR] [--from N] [--to N] --readme-only
@@ -38,6 +39,21 @@ FILE или переменная окружения MAPEX2_DATASET — при --
 ``-m <bf16> --tensor-variants <rules>`` (замеру микса из variant-файлов) и
 дополнительно учитывает фактические fallback-типы llama-quantize.
 
+Флаг --std-quants (например, ``--std-quants Q8_0,Q4_K_M``; без значений —
+дефолтный спектр из 10 квантов Q8_0 Q6_K Q5_K_M Q4_K_M Q3_K_M Q2_K IQ4_XS
+IQ3_M IQ2_M IQ1_M) дополнительно к ступеням квантизует модель в стандартные
+кванты llama.cpp: прямой вызов llama-quantize без рецепта mapex2, файлы
+``<имя>-<КВАНТ>.gguf``, KLD (при заданном --kld) — тем же прогоном
+llama-perplexity в тот же kld.json, ключи std-квантов — имена квантов
+(числовые "1".."15" заняты ступенями), логи — ``logs/<КВАНТ>.kld.log``;
+на графике это вторая серия (красная, mAPEX2 — синяя), в README — отдельная
+таблица. Перечень через запятую/пробел, регистр не важен, флаг можно
+повторять. При i-квантах без --imatrix — предупреждение в stderr, но не
+отказ: регламент imatrix AGENTS.md относится к рецептам mapex2, llama.cpp
+сам решает. Идемпотентность (готовый файл не переквантизуется, KLD из
+kld.json не пересчитывается, кроме пересоздания файла в этом запуске) и
+режим --readme-only работают для std-квантов так же, как для ступеней.
+
 Взаимодействие с HuggingFace (download/upload) в скрипт не входит и добавляется
 отдельным заданием; логика квантизации от HF-логики не смешивается.
 """
@@ -61,6 +77,19 @@ from quantize_tier import (check_imatrix, prepare_recipe, quantize_with_recipe,
 DATASET_ENV = "MAPEX2_DATASET"
 
 TIER_FILE_RE = re.compile(r"^(.*)-Tier(\d+)\.gguf$")
+
+# Файлы стандартных квантов llama.cpp: <stem>-<КВАНТ>.gguf (КВАНТ —
+# верхний регистр букв/цифр/подчёркиваний); tier-файлы проверяются раньше
+# и сюда не попадают, числовые имена исключены (ключи kld.json ступеней).
+STD_FILE_RE = re.compile(r"^(.*)-([A-Za-z0-9_]+)\.gguf$")
+
+# Допустимое имя std-кванта (после нормализации регистра).
+STD_QUANT_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+# Дефолтный спектр --std-quants без значений: 10 точек от q8 до iq1
+# (k-кванты и i-кванты).
+DEFAULT_STD_QUANTS = ["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q3_K_M",
+                      "Q2_K", "IQ4_XS", "IQ3_M", "IQ2_M", "IQ1_M"]
 
 # Разбор summary llama-perplexity — по образцу log_result.py источника.
 KLD_RES = [
@@ -133,6 +162,46 @@ def kld_value(entry):
     return None, None
 
 
+def is_tier_key(key: str) -> bool:
+    """Ключ ступени mAPEX2 в kld.json — числовая строка ("1".."15");
+    ключи std-квантов — нечисловые имена квантов, коллизий нет."""
+    return key.isdigit()
+
+
+def parse_std_quants(raw):
+    """Разбор --std-quants: None (флаг не задан) или список имён квантов.
+
+    raw — собранное argparse значение (action="append", nargs="*"): список
+    вхождений флага, каждое — список строк одного вхождения. ``--std-quants``
+    без значений даёт дефолтный спектр DEFAULT_STD_QUANTS. Разделители
+    значений — запятая и/или пробел, регистр не важен (нормализация в
+    верхний), повторы схлопываются с сохранением порядка. Числовые имена
+    отклоняются — ключи kld.json "1".."15" закреплены за ступенями.
+    """
+    if raw is None:
+        return None
+    names = []
+    for chunk in raw:
+        if isinstance(chunk, str):
+            chunk = [chunk]
+        for part in chunk:
+            names.extend(p for p in re.split(r"[,\s]+", part) if p)
+    if not names:
+        return list(DEFAULT_STD_QUANTS)
+    out = []
+    for name in names:
+        q = name.upper()
+        if not STD_QUANT_NAME_RE.match(q):
+            raise ValueError("недопустимое имя кванта: %r (ожидается "
+                             "^[A-Za-z0-9_]+$)" % name)
+        if is_tier_key(q):
+            raise ValueError("имя кванта %r занято: числовые ключи kld.json "
+                             "закреплены за ступенями mAPEX2" % name)
+        if q not in out:
+            out.append(q)
+    return out
+
+
 def run_kld(perplexity: str, tier_file: str, base_kld: str, dataset: str,
             log_path: str):
     """Прогон KLD ступени по методике AGENTS.md; возвращает (kld, kld_unc, ppl)."""
@@ -150,13 +219,66 @@ def run_kld(perplexity: str, tier_file: str, base_kld: str, dataset: str,
     return kld, kld_unc, ppl
 
 
+def measure_kld(kld_doc: dict, key: str, out_file: str, log_path: str,
+                regenerated: bool, label: str, perplexity: str,
+                base_kld: str, dataset: str, kld_path: str):
+    """KLD одного файла (ступени или std-кванта) с идемпотентностью tier'ов:
+    готовая запись kld.json не пересчитывается, старый лог используется как
+    резерв; файл, пересозданный в ЭТОМ запуске, меряется всегда — прежняя
+    запись относится к удалённому файлу и удаляется, если новый прогон не
+    удался. Обновляет kld_doc и пишет kld.json при новом прогоне."""
+    kld, kld_unc = kld_value(kld_doc.get(key))
+    if regenerated:
+        # Файл пересоздан в этом запуске: прежние значения (kld.json, старый
+        # лог) относятся к удалённому файлу — не годятся.
+        if kld is not None:
+            print("предупреждение: %s пересоздан, прежнее KLD из kld.json "
+                  "игнорируется, будет новый прогон"
+                  % os.path.basename(out_file), file=sys.stderr)
+        kld = kld_unc = None
+    elif kld is None and os.path.isfile(log_path):
+        kld, kld_unc, _ = parse_kld_log(log_path)
+    if kld is None:
+        kld, kld_unc, _ = run_kld(perplexity, out_file, base_kld, dataset,
+                                  log_path)
+        if kld is not None:
+            rec = {"kld": kld}
+            if kld_unc is not None:
+                rec["kld_unc"] = kld_unc
+            kld_doc[key] = rec
+            save_kld(kld_path, kld_doc)
+        elif regenerated:
+            # Прогон не удался: устаревшую запись оставлять нельзя,
+            # иначе README покажет KLD от старого файла.
+            if kld_doc.pop(key, None) is not None:
+                save_kld(kld_path, kld_doc)
+    if kld is not None:
+        msg = "[%s] KLD: %.4f" % (label, kld)
+        if kld_unc is not None:
+            msg += " ± %.4f" % kld_unc
+        print(msg)
+    sys.stdout.flush()
+
+
 # ------------------------------------------------------------------ README ---
 
-def build_plot(out_dir: str, rows: list) -> str:
-    """График размер ↔ KLD; возвращает имя png или None."""
-    pts = [(r["size"] / GB, r["kld"], r["kld_unc"], r["tier"])
-           for r in rows if r["kld"] is not None]
-    if len(pts) < 2:
+def build_plot(out_dir: str, rows: list, std_rows: list = None) -> str:
+    """График размер ↔ KLD; возвращает имя png или None.
+
+    Серия mAPEX2 — синяя (подписи T<N>), серия std-квантов llama.cpp —
+    красная (подписи — имена квантов).
+    """
+    std_rows = std_rows or []
+    series = []  # (цвет, легенда, [(x, y, подпись)] по возрастанию размера)
+    tier_pts = [(r["size"] / GB, r["kld"], "T%d" % r["tier"])
+                for r in rows if r["kld"] is not None]
+    if tier_pts:
+        series.append(("#4477aa", "mAPEX2 tier", sorted(tier_pts)))
+    std_pts = [(r["size"] / GB, r["kld"], r["quant"])
+               for r in std_rows if r["kld"] is not None]
+    if std_pts:
+        series.append(("#cc3311", "llama.cpp квант", sorted(std_pts)))
+    if sum(len(pts) for _, _, pts in series) < 2:
         return None
     try:
         import matplotlib
@@ -166,18 +288,21 @@ def build_plot(out_dir: str, rows: list) -> str:
         print("предупреждение: график не построен, matplotlib недоступен (%s)" % e,
               file=sys.stderr)
         return None
-    pts.sort()  # по размеру
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
     fig, ax = plt.subplots(figsize=(7, 5))
-    ax.plot(xs, ys, "-", color="#4477aa", zorder=2)
-    ax.scatter(xs, ys, s=45, color="#4477aa", zorder=3)
-    for x, y, _unc, tier in pts:
-        ax.annotate("T%d" % tier, (x, y), textcoords="offset points",
-                    xytext=(8, 6), fontsize=9)
+    for color, legend, pts in series:
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        ax.plot(xs, ys, "-", color=color, zorder=2, label=legend)
+        ax.scatter(xs, ys, s=45, color=color, zorder=3)
+        for x, y, text in pts:
+            ax.annotate(text, (x, y), textcoords="offset points",
+                        xytext=(8, 6), fontsize=9)
+    if len(series) > 1:
+        ax.legend(loc="best")
     ax.set_xlabel("размер файла, ГиБ")
     ax.set_ylabel("KLD (Mean KLD)")
-    ax.set_title("Размер ↔ KLD по ступеням лестницы")
+    ax.set_title("Размер ↔ KLD"
+                 if len(series) > 1 else "Размер ↔ KLD по ступеням лестницы")
     ax.grid(True, alpha=0.3)
     fig.tight_layout()
     png = "size-kld.png"
@@ -186,53 +311,83 @@ def build_plot(out_dir: str, rows: list) -> str:
     return png
 
 
-def build_readme(out_dir: str, stem: str, rows: list, png: str, args) -> None:
-    """README.md папки: таблица ступеней (+ график, если построен)."""
+def build_readme(out_dir: str, stem: str, rows: list, png: str, args,
+                 std_rows: list = None) -> None:
+    """README.md папки: таблица ступеней (+ таблица std-квантов, график)."""
+    std_rows = std_rows or []
     have_kld = any(r["kld"] is not None for r in rows)
+    have_kld_std = any(r["kld"] is not None for r in std_rows)
     lines = []
     lines.append("# %s — лестница mAPEX2-квантов" % stem)
     lines.append("")
     if args.model:
         lines.append("Исходная модель: `%s`" % args.model)
-    lines.append("Ступени: %d–%d из %d. Сгенерировано batch_quantize.py, %s."
-                 % (min(r["tier"] for r in rows), max(r["tier"] for r in rows),
-                    N_TIERS, datetime.now().strftime("%Y-%m-%d %H:%M")))
+    head = "Сгенерировано batch_quantize.py, %s." % datetime.now().strftime(
+        "%Y-%m-%d %H:%M")
+    if rows:
+        head = ("Ступени: %d–%d из %d. "
+                % (min(r["tier"] for r in rows), max(r["tier"] for r in rows),
+                   N_TIERS)) + head
+    lines.append(head)
     if args.readme_only:
         lines.append("")
         lines.append("Режим --readme-only: README пересобран из готовой папки "
                      "(файлы ступеней на диске, KLD — из `kld.json`).")
     lines.append("")
-    lines.append("| tier | файл | размер, ГиБ |" +
-                 (" KLD |" if have_kld else ""))
-    lines.append("|---:|---|---:|" + ("---:|" if have_kld else ""))
-    for r in sorted(rows, key=lambda r: r["tier"]):
-        row = "| %d | `%s` | %.3f |" % (r["tier"], r["file"], r["size"] / GB)
-        if have_kld:
-            if r["kld"] is None:
-                row += " — |"
-            elif r["kld_unc"] is not None:
-                row += " %.4f ± %.4f |" % (r["kld"], r["kld_unc"])
-            else:
-                row += " %.4f |" % r["kld"]
-        lines.append(row)
+    if rows:
+        lines.append("| tier | файл | размер, ГиБ |" +
+                     (" KLD |" if have_kld else ""))
+        lines.append("|---:|---|---:|" + ("---:|" if have_kld else ""))
+        for r in sorted(rows, key=lambda r: r["tier"]):
+            row = "| %d | `%s` | %.3f |" % (r["tier"], r["file"],
+                                            r["size"] / GB)
+            if have_kld:
+                row += _kld_cell(r)
+            lines.append(row)
+    if std_rows:
+        lines.append("")
+        lines.append("## Стандартные кванты llama.cpp")
+        lines.append("")
+        lines.append("| квант | файл | размер, ГиБ |" +
+                     (" KLD |" if have_kld_std else ""))
+        lines.append("|:---|---|---:|" + ("---:|" if have_kld_std else ""))
+        for r in sorted(std_rows, key=lambda r: r["quant"]):
+            row = "| %s | `%s` | %.3f |" % (r["quant"], r["file"],
+                                            r["size"] / GB)
+            if have_kld_std:
+                row += _kld_cell(r)
+            lines.append(row)
     if png:
         lines.append("")
         lines.append("![Size-KLD](%s)" % png)
     lines.append("")
-    lines.append("Квантование — mAPEX2 (per-tensor mix по 15-ступенчатой "
-                 "шкале), пакет mapex2 + llama-quantize "
-                 "(`--tensor-type-file`).%s"
-                 % (" KLD измерен `llama-perplexity --kl-divergence` против "
+    closing = ("Квантование — mAPEX2 (per-tensor mix по 15-ступенчатой "
+               "шкале), пакет mapex2 + llama-quantize "
+               "(`--tensor-type-file`).")
+    if std_rows:
+        closing += (" Стандартные кванты — прямой вызов llama-quantize "
+                    "(без рецепта mapex2).")
+    if have_kld or have_kld_std:
+        closing += (" KLD измерен `llama-perplexity --kl-divergence` против "
                     "`base_logits.kld`" +
                     (", датасет `%s`" % args.dataset
-                     if args.dataset else "") + "."
-                    if have_kld else ""))
+                     if args.dataset else "") + ".")
+    lines.append(closing)
     lines.append("")
 
     path = os.path.join(out_dir, "README.md")
     with open(path, "w") as f:
         f.write("\n".join(lines))
     print("README.md: %s" % path)
+
+
+def _kld_cell(r: dict) -> str:
+    """Ячейка KLD таблицы README для одной строки rows/std_rows."""
+    if r["kld"] is None:
+        return " — |"
+    if r["kld_unc"] is not None:
+        return " %.4f ± %.4f |" % (r["kld"], r["kld_unc"])
+    return " %.4f |" % r["kld"]
 
 
 # -------------------------------------------------------------------- modes ---
@@ -251,6 +406,25 @@ def find_tier_files(out_dir: str, stem: str = None):
     return found
 
 
+def find_std_files(out_dir: str, stem: str = None):
+    """Готовые файлы стандартных квантов llama.cpp: {quant: (stem, путь)};
+    при заданном stem — только его файлы. Tier-файлы исключены."""
+    found = {}
+    for name in sorted(os.listdir(out_dir)):
+        if TIER_FILE_RE.match(name):
+            continue
+        m = STD_FILE_RE.match(name)
+        if not m:
+            continue
+        quant = m.group(2)
+        if is_tier_key(quant) or quant != quant.upper():
+            continue
+        if stem is not None and m.group(1) != stem:
+            continue
+        found[quant] = (m.group(1), os.path.join(out_dir, name))
+    return found
+
+
 def readme_only_mode(args) -> int:
     """Пересборка README.md/графика из готовой папки, без квантизации."""
     if not os.path.isdir(args.out):
@@ -259,9 +433,12 @@ def readme_only_mode(args) -> int:
     if args.model:
         stem = re.sub(r"\.gguf$", "", os.path.basename(args.model))
     files = find_tier_files(args.out, stem)
-    if not files:
-        sys.exit("ошибка: в %s нет файлов вида <модель>-TierN.gguf" % args.out)
+    std_files = find_std_files(args.out, stem)
+    if not files and not std_files:
+        sys.exit("ошибка: в %s нет файлов вида <модель>-TierN.gguf "
+                 "или <модель>-<КВАНТ>.gguf" % args.out)
     stems = {s for s, _ in files.values()}
+    stems.update(s for s, _ in std_files.values())
     if len(stems) > 1:
         sys.exit("ошибка: в папке несколько моделей (%s); укажите исходный "
                  "GGUF модели" % ", ".join(sorted(stems)))
@@ -276,14 +453,21 @@ def readme_only_mode(args) -> int:
         rows.append({"tier": tier, "file": os.path.basename(path),
                      "size": os.path.getsize(path),
                      "kld": kld, "kld_unc": unc})
-    if not rows:
+    std_rows = []
+    for quant, (_, path) in sorted(std_files.items()):
+        kld, unc = kld_value(kld_doc.get(quant))
+        std_rows.append({"quant": quant, "file": os.path.basename(path),
+                         "size": os.path.getsize(path),
+                         "kld": kld, "kld_unc": unc})
+    if not rows and not std_rows:
         sys.exit("ошибка: в диапазоне %d–%d нет готовых tier-файлов"
                  % (args.from_tier, args.to_tier))
-    print("режим --readme-only: %d ступеней, KLD из kld.json" % len(rows))
-    png = build_plot(args.out, rows)
+    print("режим --readme-only: %d ступеней, %d std-квантов, KLD из kld.json"
+          % (len(rows), len(std_rows)))
+    png = build_plot(args.out, rows, std_rows)
     if png:
         print("график: %s" % os.path.join(args.out, png))
-    build_readme(args.out, stem, rows, png, args)
+    build_readme(args.out, stem, rows, png, args, std_rows)
     return 0
 
 
@@ -291,6 +475,10 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if args.dataset is None:
         args.dataset = os.environ.get(DATASET_ENV)
+    try:
+        std_quants = parse_std_quants(args.std_quants)
+    except ValueError as e:
+        sys.exit("ошибка: --std-quants: %s" % e)
     if args.readme_only:
         return readme_only_mode(args)
 
@@ -330,6 +518,8 @@ def main(argv=None) -> int:
     print("архитектура: %s" % read_gguf_meta(args.model).arch)
     print("ступени: %d–%d, папка вывода: %s" % (args.from_tier, args.to_tier,
                                                 args.out))
+    if std_quants:
+        print("std-кванты: %s" % ", ".join(std_quants))
 
     # Рецепты всех ступеней и проверка imatrix — до запуска квантизации:
     # если хоть одной ступени нужен imatrix, а он не задан, отказываем весь
@@ -374,42 +564,58 @@ def main(argv=None) -> int:
 
         if args.kld is None:
             continue
-        entry = kld_doc.get(str(tier))
-        kld, kld_unc = kld_value(entry)
-        if regenerated:
-            # Файл ступени пересоздан в этом запуске: прежние значения
-            # (kld.json, старый лог) относятся к удалённому файлу — не годятся.
-            if kld is not None:
-                print("предупреждение: %s пересоздан, прежнее KLD из kld.json "
-                      "игнорируется, будет новый прогон"
-                      % os.path.basename(out_file), file=sys.stderr)
-            kld = kld_unc = None
-        elif kld is None:
-            log_path = os.path.join(logs_dir, "Tier%d.kld.log" % tier)
-            kld, kld_unc, _ = parse_kld_log(log_path) if os.path.isfile(
-                log_path) else (None, None, None)
-        if kld is None:
-            kld, kld_unc, _ = run_kld(perplexity, out_file, args.kld,
-                                      args.dataset,
-                                      os.path.join(logs_dir,
-                                                   "Tier%d.kld.log" % tier))
-            if kld is not None:
-                rec = {"kld": kld}
-                if kld_unc is not None:
-                    rec["kld_unc"] = kld_unc
-                kld_doc[str(tier)] = rec
-                save_kld(kld_path, kld_doc)
-            elif regenerated:
-                # Прогон не удался: устаревшую запись оставлять нельзя,
-                # иначе README покажет KLD от старого файла.
-                if kld_doc.pop(str(tier), None) is not None:
-                    save_kld(kld_path, kld_doc)
-        if kld is not None:
-            msg = "[%s] KLD: %.4f" % (label, kld)
-            if kld_unc is not None:
-                msg += " ± %.4f" % kld_unc
-            print(msg)
+        measure_kld(kld_doc, str(tier), out_file,
+                    os.path.join(logs_dir, "Tier%d.kld.log" % tier),
+                    regenerated, label, perplexity, args.kld, args.dataset,
+                    kld_path)
+
+    # ------------------------------------------------ Стандартные кванты ---
+    for quant in std_quants:
+        label = quant
+        out_file = os.path.join(args.out, "%s-%s.gguf" % (stem, quant))
+        print()
+        print("[%s] === %s: стандартный квант llama.cpp ===" % (_now(), label))
         sys.stdout.flush()
+
+        regenerated = False
+        if os.path.isfile(out_file) and os.path.getsize(out_file) > 0:
+            print("[%s] файл уже готов, пропуск квантизации: %s"
+                  % (label, out_file))
+        else:
+            regenerated = True
+            if quant.startswith("IQ") and args.imatrix is None:
+                print("предупреждение: %s — i-квант, --imatrix не задан; "
+                      "регламент imatrix AGENTS.md относится к рецептам "
+                      "mapex2, llama.cpp сам решает — возможен отказ "
+                      "квантизации или худшее качество" % quant,
+                      file=sys.stderr)
+            cmd = [quantizer]
+            if args.imatrix is not None:
+                cmd += ["--imatrix", args.imatrix]
+            cmd += [args.model, out_file, quant.lower()]
+            print("[%s] запуск: %s" % (label, " ".join(cmd)))
+            sys.stdout.flush()
+            proc = subprocess.run(cmd)
+            if proc.returncode != 0:
+                print("ошибка: квантизация %s не удалась (rc=%d)"
+                      % (quant, proc.returncode), file=sys.stderr)
+                failed.append(quant)
+                continue
+            if not (os.path.isfile(out_file) and os.path.getsize(out_file) > 0):
+                print("ошибка: выходной файл не создан: %s" % out_file,
+                      file=sys.stderr)
+                failed.append(quant)
+                continue
+            print("[%s] готово: %s (%.3f ГиБ)"
+                  % (label, out_file, os.path.getsize(out_file) / GB))
+        sys.stdout.flush()
+
+        if args.kld is None:
+            continue
+        measure_kld(kld_doc, quant, out_file,
+                    os.path.join(logs_dir, "%s.kld.log" % quant),
+                    regenerated, label, perplexity, args.kld, args.dataset,
+                    kld_path)
 
     # ---------------------------------------------------------- README.md ---
     rows = []
@@ -421,19 +627,28 @@ def main(argv=None) -> int:
         rows.append({"tier": tier, "file": os.path.basename(out_file),
                      "size": os.path.getsize(out_file),
                      "kld": kld, "kld_unc": unc})
-    if not rows:
+    std_rows = []
+    for quant in std_quants:
+        out_file = os.path.join(args.out, "%s-%s.gguf" % (stem, quant))
+        if not (os.path.isfile(out_file) and os.path.getsize(out_file) > 0):
+            continue
+        kld, unc = kld_value(kld_doc.get(quant))
+        std_rows.append({"quant": quant, "file": os.path.basename(out_file),
+                         "size": os.path.getsize(out_file),
+                         "kld": kld, "kld_unc": unc})
+    if not rows and not std_rows:
         print("ошибка: ни одна ступень не квантизована, README не пишется",
               file=sys.stderr)
         return 1
-    png = build_plot(args.out, rows)
+    png = build_plot(args.out, rows, std_rows)
     if png:
         print("график: %s" % os.path.join(args.out, png))
-    build_readme(args.out, stem, rows, png, args)
+    build_readme(args.out, stem, rows, png, args, std_rows)
 
     if failed:
         print()
-        print("не удалось квантизовать ступени: %s"
-              % ", ".join(str(t) for t in failed), file=sys.stderr)
+        print("не удалось квантизовать: %s" % ", ".join(str(t) for t in failed),
+              file=sys.stderr)
         return 1
     return 0
 
@@ -474,6 +689,14 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--readme-only", action="store_true",
                     help="не квантизовать: пересобрать README.md и график из "
                          "уже существующей папки (KLD берётся из kld.json)")
+    ap.add_argument("--std-quants", dest="std_quants", nargs="*",
+                    action="append", metavar="QUANT",
+                    help="дополнительно к ступеням квантизовать модель в "
+                         "стандартные кванты llama.cpp прямым llama-quantize "
+                         "(без рецепта mapex2): перечень через запятую/пробел, "
+                         "регистр не важен, флаг можно повторять; без "
+                         "значений — дефолтный спектр %s"
+                         % " ".join(DEFAULT_STD_QUANTS))
     return ap
 
 
