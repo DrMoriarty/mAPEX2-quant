@@ -81,8 +81,8 @@ TIER_TEMPLATES = {
          "attn_edge": "iq3_s", "attn_mid": "iq3_s", "embed": "iq3_s"},
     15: {"gu_head": "iq1_s", "gu_tail": "iq1_s",
          "d_head": "iq1_s", "d_tail": "iq1_s",
-         "attn_edge": "iq1_s", "attn_mid": "iq1_s",
-         "shexp": "iq3_s", "embed": "iq1_s"},
+         "attn_edge": "iq3_s", "attn_mid": "iq3_s",
+         "shexp": "iq3_s", "embed": "iq3_s"},
 }
 
 # Ключ шаблона -> ключ вёдра (для нераспанованных групп шаблон тот же).

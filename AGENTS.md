@@ -123,7 +123,7 @@ q2_k → iq2_xs → iq2_xxs → iq1_m → iq1_s`. Юнит деградируе�
 | 12 | exps iq1_m/iq2_xxs, attn iq4_xs |
 | 13 | exps_gu iq1_s, exps_d iq2_xxs, attn/embed iq3_s |
 | 14 | exps_gu iq1_s, exps_d head iq2_xxs / tail iq1_s |
-| 15 | всё iq1_s, shexp iq3_s |
+| 15 | exps iq1_s, attn/embed/shexp iq3_s |
 
 Шаблон адаптируется под конкретную модель подгонкой под целевой размер
 ступени (±10%): базовый юнит берётся из шаблона, при переливе/недоборе

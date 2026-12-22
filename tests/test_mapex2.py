@@ -190,6 +190,20 @@ def test_all_tier_templates_defined():
             assert ty in SEVERITY_RANK, (tier, key, ty)
 
 
+def test_tier15_template_attn_embed_not_deeper_than_iq3_s():
+    """Инвариант качества Tier 15: attn-вёдра и embed не глубже iq3_s
+    (эксперты — iq1_s, shexp — iq3_s): attn_output и embedding — тензоры
+    внимания, никогда не квантуются «в самый пол»."""
+    tmpl = TIER_TEMPLATES[15]
+    for key in ("attn_edge", "attn_mid", "embed"):
+        assert SEVERITY_RANK[tmpl[key]] <= SEVERITY_RANK["iq3_s"], \
+            (key, tmpl[key])
+    # эксперты остаются на дне шкалы
+    assert tmpl["gu_head"] == tmpl["gu_tail"] == \
+        tmpl["d_head"] == tmpl["d_tail"] == "iq1_s"
+    assert tmpl["shexp"] == "iq3_s"
+
+
 # ------------------------------------------------------------ ступени (а) ----
 
 def _ladder(path):
