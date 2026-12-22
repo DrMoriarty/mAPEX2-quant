@@ -16,6 +16,7 @@
 `llama-perplexity --tensor-variants` (строки ``паттерн gguf-файл``; первый
 совпавший паттерн выигрывает — более специфичные head/edge идут первыми).
 """
+import sys
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
@@ -179,11 +180,49 @@ def fit_recipe(model: GgufModel, min_bytes: int, max_bytes: int, tier: int,
                   buckets=buckets)
 
 
+def _diff_buckets(a: Recipe, b: Recipe) -> List[str]:
+    """Вёдра, в которых раскладки a и b различаются: ``ключ: тип→тип``."""
+    return ["%s: %s→%s" % (k, a.assignment[k], b.assignment[k])
+            for k in sorted(a.assignment)
+            if a.assignment[k] != b.assignment[k]]
+
+
+def check_monotonicity(recipes: List[Recipe]) -> None:
+    """Страховка на вырожденные случаи новой архитектуры: у соседних ступеней
+
+    1. оценка размера не растёт с номером ступени (равные размеры допустимы);
+    2. раскладки вёдер не совпадают.
+
+    При инверсии/совпадении — предупреждение в stderr с именами ступеней, их
+    размерами и различающимися вёдрами. Типы НЕ двигаются: рецепты
+    возвращаются как есть, решение за пользователем (не подгонка).
+    """
+    for a, b in zip(recipes, recipes[1:]):
+        if b.estimated_bytes > a.estimated_bytes:
+            print("предупреждение: инверсия рабочего диапазона: рецепт "
+                  "ступени %d (%.3f ГиБ) больше ступени %d (%.3f ГиБ); "
+                  "различающиеся вёдра: %s. Рецепты возвращены без изменений."
+                  % (b.tier, b.estimated_gb, a.tier, a.estimated_gb,
+                     ", ".join(_diff_buckets(a, b)) or "—"),
+                  file=sys.stderr)
+        elif a.assignment == b.assignment:
+            print("предупреждение: раскладки вёдер ступеней %d и %d совпадают "
+                  "(размер обеих %.3f ГиБ). Рецепты возвращены без изменений."
+                  % (a.tier, b.tier, a.estimated_gb), file=sys.stderr)
+
+
 def build_all_tiers(model: GgufModel, min_bytes: int, max_bytes: int,
                     cls: Optional[Classification] = None) -> List[Recipe]:
-    """Рецепты всех 15 ступеней (для таблицы CLI)."""
-    return [fit_recipe(model, min_bytes, max_bytes, tier=i, cls=cls)
-            for i in range(1, N_TIERS + 1)]
+    """Рецепты всех 15 ступеней (для таблицы CLI).
+
+    После генерации шаблонных рецептов — проверка монотонности рабочего
+    диапазона (см. check_monotonicity): при инверсии/совпадении соседних
+    ступеней печатается предупреждение, рецепты возвращаются как есть.
+    """
+    recipes = [fit_recipe(model, min_bytes, max_bytes, tier=i, cls=cls)
+               for i in range(1, N_TIERS + 1)]
+    check_monotonicity(recipes)
+    return recipes
 
 
 # --------------------------------------------------------------- эмиссия ----

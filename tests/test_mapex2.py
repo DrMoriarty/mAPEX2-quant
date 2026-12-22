@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 
 import pytest
 
@@ -29,7 +30,8 @@ from mapex2 import (GB, N_TIERS, SEVERITY_CHAIN, classify, compute_anchors,
                     target_bytes, tensor_type_file)
 from mapex2.groups import (ATTN_BUCKETS, EXPERT_BUCKETS, INVARIANT_PAIRS,
                            SEVERITY_RANK)
-from mapex2.recipes import TIER_TEMPLATES, template_assignment
+from mapex2.recipes import (TIER_TEMPLATES, build_all_tiers,
+                            check_monotonicity, template_assignment)
 from mapex2.tiers import model_type_bytes
 
 import functools
@@ -284,6 +286,110 @@ def test_recipe_tier1_is_all_q8_0():
     r = fit_recipe(model, mn, mx, tier=1, cls=cls)
     assert set(r.assignment.values()) == {"q8_0"}
     assert r.estimated_bytes == mx
+
+
+# ------------------------------------------------- монотонность диапазона ----
+
+def test_check_monotonicity_inversion_warning(capsys):
+    """Инверсия (размер ступени N+1 больше ступени N) — предупреждение
+    в stderr с именами ступеней, размерами и различающимися вёдрами."""
+    model = _synthetic_model(n_blocks=8)
+    cls = classify(model)
+    mn, mx = compute_anchors(model, cls)
+    r1 = fit_recipe(model, mn, mx, tier=1, cls=cls)
+    r2 = fit_recipe(model, mn, mx, tier=2, cls=cls)
+    assert r1.estimated_bytes > r2.estimated_bytes
+    inv2 = replace(r2, estimated_bytes=r1.estimated_bytes + 1234)
+    check_monotonicity([r1, inv2])
+    err = capsys.readouterr().err
+    assert "инверсия" in err
+    assert "ступени 2" in err and "ступени 1" in err
+    assert "ГиБ" in err  # размеры ступеней присутствуют в сообщении
+    # различающееся ведро между шаблонами tier 1 и 2 — exps_gu:tail
+    assert "exps_gu:tail: q8_0→q6_k" in err
+
+
+def test_check_monotonicity_identical_layouts_warning(capsys):
+    """Совпадающие раскладки соседних ступеней — предупреждение в stderr."""
+    model = _synthetic_model(n_blocks=8)
+    cls = classify(model)
+    mn, mx = compute_anchors(model, cls)
+    r2 = fit_recipe(model, mn, mx, tier=2, cls=cls)
+    r2_clone = replace(r2, tier=3)
+    check_monotonicity([r2, r2_clone])
+    err = capsys.readouterr().err
+    assert "совпадают" in err
+    assert "ступеней 2 и 3" in err
+
+
+def test_check_monotonicity_equal_sizes_different_layouts_silent(capsys):
+    """Равные размеры при различных раскладках — допустимы, без предупреждения."""
+    model = _synthetic_model(n_blocks=8)
+    cls = classify(model)
+    mn, mx = compute_anchors(model, cls)
+    r2 = fit_recipe(model, mn, mx, tier=2, cls=cls)
+    r3 = fit_recipe(model, mn, mx, tier=3, cls=cls)
+    assert r2.assignment != r3.assignment
+    check_monotonicity([replace(r3, estimated_bytes=r2.estimated_bytes), r2])
+    assert capsys.readouterr().err == ""
+
+
+def test_build_all_tiers_returns_recipes_as_is_on_inversion(
+        monkeypatch, capsys):
+    """При инверсии build_all_tiers печатает предупреждение и возвращает
+    рецепты без изменений (типы не двигаются)."""
+    import mapex2.recipes as recipes_mod
+    model = _synthetic_model(n_blocks=8)
+    cls = classify(model)
+    mn, mx = compute_anchors(model, cls)
+    genuine = [fit_recipe(model, mn, mx, tier=t, cls=cls)
+               for t in range(1, 16)]
+    # инверсия: рецепт ступени 2 искусственно крупнее ступени 1;
+    # assignment (типы вёдер) при этом не трогается
+    fake = list(genuine)
+    fake[1] = replace(genuine[1],
+                      estimated_bytes=genuine[0].estimated_bytes + 10 ** 9)
+    by_tier = {r.tier: r for r in fake}
+    monkeypatch.setattr(
+        recipes_mod, "fit_recipe",
+        lambda model_, mn_, mx_, tier, cls=None: by_tier[tier])
+    out = recipes_mod.build_all_tiers(model, mn, mx, cls=cls)
+    assert out == fake  # рецепты возвращены как есть
+    assert [r.tier for r in out] == list(range(1, 16))
+    assert all(out[i].assignment == genuine[i].assignment  # типы не двигались
+               for i in range(15))
+    err = capsys.readouterr().err
+    assert "инверсия" in err and "ступени 2" in err and "ступени 1" in err
+
+
+def test_build_all_tiers_synthetic_no_warning(capsys):
+    # 40 блоков: эксперты доминируют над embed — реалистичные пропорции
+    model = _synthetic_model(n_blocks=40)
+    cls = classify(model)
+    mn, mx = compute_anchors(model, cls)
+    recipes = build_all_tiers(model, mn, mx, cls=cls)
+    assert capsys.readouterr().err == ""
+    sizes = [r.estimated_bytes for r in recipes]
+    assert all(a > b for a, b in zip(sizes, sizes[1:])), sizes
+    for a, b in zip(recipes, recipes[1:]):
+        assert a.assignment != b.assignment, (a.tier, b.tier)
+
+
+@pytest.mark.parametrize("model_kind", ["mellum", "ornith"])
+def test_build_all_tiers_reference_models_no_warning(model_kind, capsys):
+    """Референс-модели: предупреждений нет, размеры не возрастают с номером
+    ступени, раскладки соседних ступеней различаются."""
+    if model_kind == "mellum":
+        model, cls = _mellum()
+    else:
+        model, cls = _ornith()
+    mn, mx = compute_anchors(model, cls)
+    recipes = build_all_tiers(model, mn, mx, cls=cls)
+    assert capsys.readouterr().err == ""
+    sizes = [r.estimated_bytes for r in recipes]
+    assert all(a >= b for a, b in zip(sizes, sizes[1:])), sizes
+    for a, b in zip(recipes, recipes[1:]):
+        assert a.assignment != b.assignment, (a.tier, b.tier)
 
 
 def test_recipe_size_estimation_matches_sum():
