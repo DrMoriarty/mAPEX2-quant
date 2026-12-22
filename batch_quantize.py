@@ -16,7 +16,8 @@
 
     <имя модели>-TierN.gguf   по одному файлу на ступень
     README.md                 таблица tier / файл / размер / KLD
-    size-kld.png              график размер ↔ KLD (если KLD измерялся)
+    size-kld.png              график размер ↔ KLD (если KLD измерялся;
+                              ось X — размер без MTP/NextN-слоёв)
     kld.json                  измеренные KLD-значения по ступеням
     logs/TierN.kld.log        логи llama-perplexity
 
@@ -47,7 +48,11 @@ IQ3_M IQ2_M IQ1_M) дополнительно к ступеням квантиз
 llama-perplexity в тот же kld.json, ключи std-квантов — имена квантов
 (числовые "1".."15" заняты ступенями), логи — ``logs/<КВАНТ>.kld.log``;
 на графике это вторая серия (красная, mAPEX2 — синяя), в README — отдельная
-таблица. Перечень через запятую/пробел, регистр не важен, флаг можно
+таблица. Ось X графика — размер файла без тензоров MTP/NextN-слоёв: у
+mAPEX2-ступеней MTP всегда bf16 (константа по ступеням), у std-квантов
+llama.cpp MTP квантуется вместе с моделью, вычитание фактического размера
+MTP-тензоров каждого файла делает точки сравнимыми и отражает требуемую
+VRAM (в таблицах README при этом фактический размер файла). Перечень через запятую/пробел, регистр не важен, флаг можно
 повторять. При i-квантах без --imatrix — предупреждение в stderr, но не
 отказ: регламент imatrix AGENTS.md относится к рецептам mapex2, llama.cpp
 сам решает. Идемпотентность (готовый файл не переквантизуется, KLD из
@@ -260,21 +265,47 @@ def measure_kld(kld_doc: dict, key: str, out_file: str, log_path: str,
     sys.stdout.flush()
 
 
+def mtp_bytes(path: str) -> int:
+    """Фактический размер MTP/NextN-тензоров файла, байт (по метаданным GGUF).
+
+    Суммирует n_bytes тензоров из блоков >= base_block_count — это вычитаемая
+    часть оси X графика Size↔KLD (см. build_plot). Ошибки чтения метаданных
+    (ImportError/OSError/ValueError — не-GGUF файл, битый заголовок, нет
+    пакета gguf) не фатальны: предупреждение в stderr и 0 — точки графика
+    остаются в прежних координатах фактического размера файла.
+    """
+    try:
+        model = read_gguf_meta(path)
+        blocks = model.mtp_blocks
+        return sum(t.n_bytes for t in model.tensors
+                   if t.block is not None and t.block in blocks)
+    except (ImportError, OSError, ValueError) as e:
+        print("предупреждение: метаданные %s не прочитаны, MTP не вычитается "
+              "из оси X графика (%s)" % (os.path.basename(path), e),
+              file=sys.stderr)
+        return 0
+
+
 # ------------------------------------------------------------------ README ---
 
 def build_plot(out_dir: str, rows: list, std_rows: list = None) -> str:
     """График размер ↔ KLD; возвращает имя png или None.
 
     Серия mAPEX2 — синяя (подписи T<N>), серия std-квантов llama.cpp —
-    красная (подписи — имена квантов).
+    красная (подписи — имена квантов). Координата X обеих серий — размер
+    файла без тензоров MTP/NextN-слоёв (поле mtp строки), чтобы точки были
+    сравнимы между собой и отражали требуемую VRAM: у mAPEX2-ступеней MTP
+    всегда bf16 (константа по ступеням), у std-квантов llama.cpp MTP
+    квантуется вместе с моделью. Графа «размер, ГиБ» в README.md при этом
+    показывает фактический размер файла (для скачивания).
     """
     std_rows = std_rows or []
-    series = []  # (цвет, легенда, [(x, y, подпись)] по возрастанию размера)
-    tier_pts = [(r["size"] / GB, r["kld"], "T%d" % r["tier"])
+    series = []  # (цвет, легенда, [(x, y, подпись)] по возрастанию x)
+    tier_pts = [((r["size"] - r["mtp"]) / GB, r["kld"], "T%d" % r["tier"])
                 for r in rows if r["kld"] is not None]
     if tier_pts:
         series.append(("#4477aa", "mAPEX2 tier", sorted(tier_pts)))
-    std_pts = [(r["size"] / GB, r["kld"], r["quant"])
+    std_pts = [((r["size"] - r["mtp"]) / GB, r["kld"], r["quant"])
                for r in std_rows if r["kld"] is not None]
     if std_pts:
         series.append(("#cc3311", "llama.cpp квант", sorted(std_pts)))
@@ -299,7 +330,7 @@ def build_plot(out_dir: str, rows: list, std_rows: list = None) -> str:
                         xytext=(8, 6), fontsize=9)
     if len(series) > 1:
         ax.legend(loc="best")
-    ax.set_xlabel("размер файла, ГиБ")
+    ax.set_xlabel("размер без MTP-слоёв, ГиБ")
     ax.set_ylabel("KLD (Mean KLD)")
     ax.set_title("Размер ↔ KLD"
                  if len(series) > 1 else "Размер ↔ KLD по ступеням лестницы")
@@ -360,6 +391,10 @@ def build_readme(out_dir: str, stem: str, rows: list, png: str, args,
     if png:
         lines.append("")
         lines.append("![Size-KLD](%s)" % png)
+        lines.append("")
+        lines.append("Ось X графика — размер без MTP/NextN-слоёв (оценка "
+                     "VRAM); в таблицах выше — фактический размер файла "
+                     "(для скачивания).")
     lines.append("")
     closing = ("Квантование — mAPEX2 (per-tensor mix по 15-ступенчатой "
                "шкале), пакет mapex2 + llama-quantize "
@@ -451,14 +486,14 @@ def readme_only_mode(args) -> int:
             continue
         kld, unc = kld_value(kld_doc.get(str(tier)))
         rows.append({"tier": tier, "file": os.path.basename(path),
-                     "size": os.path.getsize(path),
+                     "size": os.path.getsize(path), "mtp": mtp_bytes(path),
                      "kld": kld, "kld_unc": unc})
     std_rows = []
     for quant, (_, path) in sorted(std_files.items()):
         kld, unc = kld_value(kld_doc.get(quant))
         std_rows.append({"quant": quant, "file": os.path.basename(path),
                          "size": os.path.getsize(path),
-                         "kld": kld, "kld_unc": unc})
+                         "mtp": mtp_bytes(path), "kld": kld, "kld_unc": unc})
     if not rows and not std_rows:
         sys.exit("ошибка: в диапазоне %d–%d нет готовых tier-файлов"
                  % (args.from_tier, args.to_tier))
@@ -626,7 +661,7 @@ def main(argv=None) -> int:
         kld, unc = kld_value(kld_doc.get(str(tier)))
         rows.append({"tier": tier, "file": os.path.basename(out_file),
                      "size": os.path.getsize(out_file),
-                     "kld": kld, "kld_unc": unc})
+                     "mtp": mtp_bytes(out_file), "kld": kld, "kld_unc": unc})
     std_rows = []
     for quant in std_quants:
         out_file = os.path.join(args.out, "%s-%s.gguf" % (stem, quant))
@@ -635,6 +670,7 @@ def main(argv=None) -> int:
         kld, unc = kld_value(kld_doc.get(quant))
         std_rows.append({"quant": quant, "file": os.path.basename(out_file),
                          "size": os.path.getsize(out_file),
+                         "mtp": mtp_bytes(out_file),
                          "kld": kld, "kld_unc": unc})
     if not rows and not std_rows:
         print("ошибка: ни одна ступень не квантизована, README не пишется",

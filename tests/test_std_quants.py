@@ -5,7 +5,7 @@
 import pytest
 
 from batch_quantize import (DEFAULT_STD_QUANTS, build_parser, find_std_files,
-                            is_tier_key, main, parse_std_quants)
+                            is_tier_key, main, mtp_bytes, parse_std_quants)
 
 
 # ------------------------------------------------------------ разбор флага ---
@@ -121,3 +121,26 @@ def test_readme_only_error_when_no_files(tmp_path):
     out.mkdir()
     with pytest.raises(SystemExit):
         main(["--readme-only", "--out", str(out)])
+
+
+# ------------------------------------------------------------- MTP на оси X ---
+
+def test_mtp_bytes_fallback_zero_on_fake_file(tmp_path, capsys):
+    # Не-GGUF файл: предупреждение в stderr и mtp=0 (прежнее поведение).
+    fake = tmp_path / "Model-Tier1.gguf"
+    fake.write_bytes(b"\x00")
+    assert mtp_bytes(str(fake)) == 0
+    err = capsys.readouterr().err
+    assert "предупреждение" in err and "Model-Tier1.gguf" in err
+
+
+def test_readme_only_survives_fake_files(tmp_path, capsys):
+    # readme-only на фейковых (не-GGUF) файлах не падает: mtp=0, график
+    # строится по фактическому размеру, README обычный.
+    out = _make_out(tmp_path, tier1=True, q4km=True)
+    rc = main(["--readme-only", "--out", str(out), "--from", "1", "--to", "1"])
+    assert rc == 0
+    err = capsys.readouterr().err
+    assert err.count("MTP") == 2  # по предупреждению на каждый файл
+    readme = (out / "README.md").read_text()
+    assert "| tier | файл | размер, ГиБ |" in readme
