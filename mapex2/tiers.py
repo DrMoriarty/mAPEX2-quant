@@ -26,6 +26,11 @@ DEFAULT_TOLERANCE = 0.1
 MAX_TYPE = "q8_0"
 MIN_TYPE = "iq1_s"
 
+# Ступень-исключение: тернарный квант («ternary v2», Prism PTQ1_0 — см.
+# recipes.ternary_recipe). Проверен измерениями 2026-12-25 (KLD 0.6707 против
+# 0.8358 у шаблонного Tier 15 при том же размере ~8.50 ГиБ).
+TERNARY_TIER = N_TIERS
+
 
 def target_bytes(tier: int, min_bytes: int, max_bytes: int,
                  power: float = DEFAULT_POWER) -> int:

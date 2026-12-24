@@ -123,7 +123,7 @@ q2_k → iq2_xs → iq2_xxs → iq1_m → iq1_s`. Юнит деградируе�
 | 12 | exps iq1_m/iq2_xxs, attn iq4_xs |
 | 13 | exps_gu iq1_s, exps_d iq2_xxs, attn/embed iq3_s |
 | 14 | exps_gu iq1_s, exps_d head iq2_xxs / tail iq1_s |
-| 15 | exps iq1_s, attn/embed/shexp iq3_s |
+| 15 | тернарный квант («ternary v2»): exps_gu PTQ1_0, exps_d IQ2_XXS, attn/embed/shexp Q4_K, MTP-слой — эксперты PTQ1_0 + остальное Q4_K (рецепт фиксированный, без подгонки; перед квантизацией — WHT-фолдинг экспертов базовых блоков `gguf_hadamard_fold --block-size 512 --sign-mode identity`; требует imatrix и специализированную llama.cpp с Prism-типом PTQ1_0, замер 2026-12-25: KLD 0.6707 @ 8.50 ГиБ против 0.8358 @ 8.498 ГиБ у шаблонного) |
 
 Шаблон адаптируется под конкретную модель подгонкой под целевой размер
 ступени (±10%): базовый юнит берётся из шаблона, при переливе/недоборе
@@ -179,6 +179,10 @@ $BIN/llama-perplexity \
   `llama-quantize --tensor-type-file ... [--imatrix ...]`.
 - Если рецепт содержит imatrix-обязательные типы и `--imatrix` не задан —
   ошибка до запуска квантизации.
+- Tier 15 — тернарный квант: перед квантизацией исходник фолдуется WHT
+  (`gguf.scripts.gguf_hadamard_fold`, путь к gguf-py — из `MAPEX2_GGUF_PY`
+  или из каталога `--bin`); бинарник без поддержки PTQ1_0 (dry-run с типом
+  падает) — предупреждение и отказ ступени с ненулевым кодом.
 
 ### estimate_tier.py
 

@@ -27,7 +27,7 @@ from .fallback import tensor_bytes
 from .gguf_meta import GgufModel, quant_bytes
 from .groups import (ATTN_BUCKETS, Classification, EXPERT_BUCKETS,
                      INVARIANT_PAIRS, SEVERITY_RANK, classify)
-from .tiers import GB, N_TIERS
+from .tiers import GB, N_TIERS, TERNARY_TIER
 
 MAX_TYPE = "q8_0"
 MIN_TYPE = "iq1_s"
@@ -105,6 +105,8 @@ class Recipe:
     estimated_bytes: int
     buckets: Dict[str, List[str]] = field(default_factory=list)  # key->имена
     pinned: Dict[str, str] = field(default_factory=dict)  # имя->исходный тип
+    ternary: bool = False               # тернарный рецепт (Prism PTQ1_0)
+    ternary_rules: List[tuple] = field(default_factory=list)  # (паттерн, тип)
 
     @property
     def estimated_gb(self) -> float:
@@ -179,6 +181,134 @@ def fit_recipe(model: GgufModel, min_bytes: int, max_bytes: int, tier: int,
                   buckets=buckets, pinned=pinned)
 
 
+# ------------------------------------------------- тернарный Tier 15 ----
+# («ternary v2», проверен измерениями 2026-12-25: KLD 0.6707 ± 0.0038 при
+# размере 8.50 ГиБ против 0.8358 @ 8.498 ГиБ у шаблонного Tier 15).
+#
+# Рецепт фиксированный — шаблон ступени и подгонка не применяются: gate/up
+# эксперты базовых блоков -> PTQ1_0, down-эксперты -> IQ2_XXS, attn/ssm/
+# shexp/embed -> Q4_K, весь MTP/NextN-слой -> эксперты PTQ1_0 + остальное
+# Q4_K. Тернарный тип требует предварительного WHT-фолдинга исходника
+# (метаданные prism.hadamard.*) — его выполняет quantize_tier.py.
+
+# Тернарный тип Prism (atomic-llama-cpp-turboquant): 1.75 bpw ternarization,
+# группа 128, требует метаданных prism.hadamard.* (WHT-фолдинг).
+TQ_TYPE = "ptq1_0"
+# Down-эксперты базовых блоков.
+TQ_D_TYPE = "iq2_xxs"
+# attn/ssm/shexp/embed и весь прочий квантуемый вес (в т.ч. MTP вне экспертов).
+TQ_ATTN_TYPE = "q4_k"
+
+# Параметры WHT-фолдинга (gguf_hadamard_fold), проверены измерениями.
+TQ_FOLD_BLOCK_SIZE = 512
+TQ_FOLD_SIGN_MODE = "identity"
+
+
+def _blocks_class(n: int) -> str:
+    """Regex-альтернатива чисел 0..n-1 в стиле референс-рецепта:
+    40 -> ``[0-9]|[12][0-9]|3[0-9]`` (единицы, полные десятилетия со
+    схлопнутыми подряд идущими десятками, последнее десятилетие отдельно)."""
+    if n <= 0:
+        raise ValueError("n должен быть >= 1, получен %d" % n)
+    parts = []
+    units = min(n, 10)
+    parts.append("[0-9]" if units == 10 else "[0-%d]" % (units - 1))
+    full = [d for d in range(1, (n - 1) // 10) if d * 10 + 9 <= n - 1]
+    if full:
+        runs, start, prev = [], full[0], full[0]
+        for d in full[1:]:
+            if d == prev + 1:
+                prev = d
+            else:
+                runs.append((start, prev))
+                start = prev = d
+        runs.append((start, prev))
+        for a, b in runs:
+            digit = "[%d%d]" % (a, b) if b - a == 1 else \
+                ("[%d-%d]" % (a, b) if b - a > 1 else str(a))
+            parts.append("%s[0-9]" % digit)
+    last = (n - 1) // 10
+    if last >= 1:
+        hi = (n - 1) % 10
+        parts.append("%d[0-%d]" % (last, hi) if hi < 9 else "%d[0-9]" % last)
+    return "|".join(parts)
+
+
+def ternary_fold_pattern(model: GgufModel) -> str:
+    """Паттерн выбора тензоров для WHT-фолдинга: эксперты базовых блоков."""
+    return r"blk\.(?:%s)\.ffn_(gate|up|down)_exps" % _blocks_class(
+        model.base_block_count)
+
+
+def ternary_rules(model: GgufModel) -> List[tuple]:
+    """Правила tensor-type-file тернарного Tier 15: (regex-паттерн, тип).
+
+    Порядок существен — llama-quantize сопоставляет строки regex_search'ом,
+    первый совпавший паттерн выигрывает. Для модели с 40 базовыми блоками и
+    одним MTP-слоем (blk.40) правила совпадают с проверенным измерениями
+    референс-файлом дословно.
+    """
+    rules = []
+    mtp = sorted(model.mtp_blocks)
+    if mtp:
+        mb = str(mtp[0]) if len(mtp) == 1 else "|".join(str(b) for b in mtp)
+        rules.append((r"^blk\.%s\.ffn_(gate|up|down)_exps\.weight" % mb,
+                      TQ_TYPE))
+        rules.append((r"^blk\.%s\..*" % mb, TQ_ATTN_TYPE))
+    if model.base_block_count:
+        rules.append((r"^blk\.(%s)\.ffn_down_exps\.weight"
+                      % _blocks_class(model.base_block_count), TQ_D_TYPE))
+    rules.append((r"ffn_(gate|up)_exps\.weight", TQ_TYPE))
+    rules.append((r"ffn_down_exps\.weight", TQ_TYPE))
+    rules.append((r".*", TQ_ATTN_TYPE))
+    return rules
+
+
+def ternary_type_file(model: GgufModel) -> str:
+    """Содержимое tensor-type-file тернарного Tier 15 (см. ternary_rules)."""
+    return "".join("%s=%s\n" % (pat, ty) for pat, ty in ternary_rules(model))
+
+
+def ternary_recipe(model: GgufModel, cls: Optional[Classification] = None,
+                   min_bytes: int = 0, max_bytes: int = 0) -> Recipe:
+    """Рецепт тернарного Tier 15 — фиксированная раскладка без подгонки.
+
+    Вёдра: exps_gu -> PTQ1_0, exps_d -> IQ2_XXS, attn/shexp/embed -> Q4_K.
+    Оценка размера считается по всем тензорам модели в типах правил
+    (в т.ч. MTP-слой: эксперты PTQ1_0, остальной вес Q4_K — в тернарном
+    рецепте MTP квантуется, в отличие от шаблонных ступеней).
+    """
+    if cls is None:
+        cls = classify(model)
+    assignment = {}
+    for key, bucket in cls.buckets.items():
+        assignment[key] = (TQ_TYPE if bucket.group == "exps_gu" else
+                           TQ_D_TYPE if bucket.group == "exps_d" else
+                           TQ_ATTN_TYPE)
+    unit_bytes = {k: unit_type_bytes(cls, k, ty)
+                  for k, ty in assignment.items()}
+    bucket_names = {t.name for b in cls.buckets.values() for t in b.tensors}
+    expert_re = re.compile(r"ffn_(?:gate|up|down)_exps\.weight$")
+    other_bytes = 0
+    for t in model.tensors:
+        if t.name in bucket_names:
+            continue
+        if not t.quantizable:
+            other_bytes += t.n_bytes
+        elif t.block in model.mtp_blocks and expert_re.search(t.name):
+            other_bytes += quant_bytes(t.n_elements, TQ_TYPE)
+        else:
+            other_bytes += quant_bytes(t.n_elements, TQ_ATTN_TYPE)
+    buckets = {k: [t.name for t in cls.buckets[k].tensors]
+               for k in cls.buckets}
+    return Recipe(tier=TERNARY_TIER, min_bytes=min_bytes, max_bytes=max_bytes,
+                  assignment=assignment, unit_bytes=unit_bytes,
+                  fixed_bytes=other_bytes, estimated_bytes=other_bytes
+                  + sum(unit_bytes.values()),
+                  buckets=buckets, pinned={}, ternary=True,
+                  ternary_rules=ternary_rules(model))
+
+
 def _diff_buckets(a: Recipe, b: Recipe) -> List[str]:
     """Вёдра, в которых раскладки a и b различаются: ``ключ: тип→тип``."""
     return ["%s: %s→%s" % (k, a.assignment[k], b.assignment[k])
@@ -230,6 +360,7 @@ def recipe_to_dict(recipe: Recipe) -> dict:
     """Recipe JSON (для отладки и запуска скриптов 1–3)."""
     return {
         "tier": recipe.tier,
+        "ternary": recipe.ternary,
         "estimated_bytes": recipe.estimated_bytes,
         "estimated_gb": round(recipe.estimated_gb, 4),
         "min_bytes": recipe.min_bytes,
@@ -237,6 +368,8 @@ def recipe_to_dict(recipe: Recipe) -> dict:
         "fixed_bytes": recipe.fixed_bytes,
         "pinned": dict(recipe.pinned),
         "assignment": dict(recipe.assignment),
+        "ternary_rules": [["%s" % p, t] for p, t in recipe.ternary_rules]
+        if recipe.ternary else [],
         "units": [
             {"bucket": key, "type": recipe.assignment[key],
              "bytes": recipe.unit_bytes[key], "tensors": recipe.buckets[key]}
@@ -258,9 +391,13 @@ def _anchored(name: str) -> str:
 
 
 def tensor_type_file(recipe: Recipe) -> str:
-    """Содержимое tensor-type-file для `llama-quantize --tensor-type-file`:
-    строки ``^tensor_name$=ggml_type`` (имя экранировано и анкорено —
-    совпадает только с самим собой, см. _anchored).
+    """Содержимое tensor-type-file для `llama-quantize --tensor-type-file`.
+
+    Тернарный рецепт (recipe.ternary): фиксированные regex-правила
+    recipe.ternary_rules (см. ternary_rules) — не пер-тензорные строки.
+
+    Шаблонный рецепт: строки ``^tensor_name$=ggml_type`` (имя экранировано и
+    анкорено — совпадает только с самим собой, см. _anchored).
 
     Помимо вёдер рецепта выписываются закреплённые тензоры recipe.pinned
     (квантуемые тензоры вне вёдер — MTP/NextN-слой и прочие вне групп) со
@@ -268,6 +405,9 @@ def tensor_type_file(recipe: Recipe) -> str:
     деградировал бы в позиционный q8_0. Тензоры f32/прочих NON_WEIGHT_TYPES
     не квантизуются — строк для них не нужно.
     """
+    if recipe.ternary:
+        return "".join("%s=%s\n" % (pat, ty)
+                       for pat, ty in recipe.ternary_rules)
     lines = []
     for name, ty in sorted(recipe.pinned.items()):
         lines.append("%s=%s" % (_anchored(name), ty))

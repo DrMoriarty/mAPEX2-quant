@@ -11,8 +11,14 @@
 Для каждой ступени N из диапазона --from..--to (по умолчанию все 15) генерируется
 рецепт пакетом mapex2 и запускается llama-quantize (через переиспользуемые
 функции quantize_tier.py, с теми же запретами imatrix-типов: если рецепт
-ступени содержит iq2_xxs/iq2_xs/iq3_xxs/iq1_m/iq1_s/q2_k, а --imatrix не задан,
-весь запуск отказывает ДО квантизации). Итог — папка --out:
+ступени содержит ptq1_0/iq2_xxs/iq2_xs/iq3_xxs/iq1_m/iq1_s/q2_k, а --imatrix
+не задан, весь запуск отказывает ДО квантизации). Ступень 15 — тернарный
+квант («ternary v2», Prism PTQ1_0): перед квантизацией исходник фолдуется
+WHT (gguf_hadamard_fold, метаданные prism.hadamard.*); если бинарник не
+поддерживает PTQ1_0 — предупреждение, ступень пропускается, диапазон
+продолжается. В README для готовой тернарной ступени добавляется пометка:
+файл считается только специализированной llama.cpp (atomic-llama-cpp-
+turboquant). Итог — папка --out:
 
     <имя модели>-TierN.gguf   по одному файлу на ступень
     README.md                 таблица tier / файл / размер / KLD
@@ -72,10 +78,11 @@ from datetime import datetime
 
 from mapex2.gguf_meta import read_gguf_meta
 from mapex2.groups import classify
-from mapex2.tiers import GB, N_TIERS
+from mapex2.tiers import GB, N_TIERS, TERNARY_TIER
 
-from quantize_tier import (check_imatrix, prepare_recipe, quantize_with_recipe,
-                           resolve_binary)
+from quantize_tier import (check_imatrix, prepare_recipe,
+                           quantize_with_recipe, resolve_binary,
+                           ternary_supported)
 
 # Переменная окружения с датасетом для KLD-прогонов (приоритет ниже --dataset,
 # дефолтного пути нет) — в стиле MAPEX2_GGUF_PY.
@@ -387,6 +394,15 @@ def build_readme(out_dir: str, stem: str, rows: list, png: str, args,
             if have_kld:
                 row += _kld_cell(r)
             lines.append(row)
+    # Пометка тернарной ступени: файл с Prism-типом PTQ1_0 и метаданными
+    # prism.hadamard.* обычная llama.cpp не читает.
+    if any(r["tier"] == TERNARY_TIER for r in rows):
+        lines.append("")
+        lines.append("> **Tier%d (тернарный)** запускается только на "
+                     "специализированной llama.cpp (atomic-llama-cpp-"
+                     "turboquant): пер-тензорный тип `PTQ1_0` и метаданные "
+                     "`prism.hadamard.*` обычная llama.cpp не поддерживает — "
+                     "модель на ней считается неправильно." % TERNARY_TIER)
     if std_rows:
         lines.append("")
         lines.append("## Стандартные кванты llama.cpp")
@@ -526,6 +542,8 @@ def main(argv=None) -> int:
         std_quants = parse_std_quants(args.std_quants)
     except ValueError as e:
         sys.exit("ошибка: --std-quants: %s" % e)
+    if std_quants is None:
+        std_quants = []
     if args.readme_only:
         return readme_only_mode(args)
 
@@ -591,6 +609,12 @@ def main(argv=None) -> int:
             print("[%s] файл уже готов, пропуск квантизации: %s"
                   % (label, out_file))
         else:
+            if recipe.ternary and not ternary_supported(quantizer, args.model):
+                print("предупреждение: ступень %d (тернарная) пропущена: "
+                      "бинарник не поддерживает PTQ1_0; остальной диапазон "
+                      "продолжается" % tier, file=sys.stderr)
+                failed.append(tier)
+                continue
             regenerated = True
             try:
                 quantize_with_recipe(recipe, args.model, out_file, quantizer,
