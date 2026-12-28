@@ -76,6 +76,25 @@ NON_WEIGHT_TYPES = ("f32", "f64", "i8", "i16", "i32", "i64")
 
 BLK_RE = re.compile(r"blk\.(\d+)\.")
 
+# Сплит-GGUF (формат llama.cpp/unsloth): <base>-000NN-of-NNNNNN.gguf.
+# Весь KV-блок метаданных лежит в первом шарде (tensor_count = 0 в остальных),
+# тензоры распределены по всем шардам.
+GGUF_SPLIT_RE = re.compile(
+    r"^(?P<base>.*)-(?P<first>\d{5})-of-(?P<total>\d{5})\.gguf$",
+    re.IGNORECASE)
+
+
+def _split_shard_paths(path: str) -> List[str]:
+    """Список шард(-ов) GGUF: для сплита — все шарды 1..total, иначе сам файл."""
+    m = GGUF_SPLIT_RE.match(os.path.basename(path))
+    if not m:
+        return [path]
+    d = os.path.dirname(path) or "."
+    base = m.group("base")
+    total = int(m.group("total"))
+    return [os.path.join(d, "%s-%05d-of-%05d.gguf" % (base, i, total))
+            for i in range(1, total + 1)]
+
 
 def quant_bytes(n_elements: int, ggml_type: str) -> int:
     """Размер тензора из n_elements в типе ggml_type по блочной структуре."""
@@ -175,11 +194,17 @@ def _field_scalar(fields, key):
 def read_gguf_meta(path: str) -> GgufModel:
     """Читает заголовок GGUF: arch, блоки, nextn и все тензоры.
 
-    Данные тензоров не читаются (mmap только заголовка) — работает на файлах
-    любого размера.
+    Данные тензоров не читаются (mmap только заголовков) — работает на файлах
+    любого размера. Для сплит-GGUF («-00001-of-00003.gguf») KV-метаданные
+    берутся из первого шарда, список тензоров собирается по всем шардам.
     """
     gguf = _import_gguf()
-    reader = gguf.GGUFReader(path)
+    shards = _split_shard_paths(path)
+    missing = [p for p in shards if not os.path.exists(p)]
+    if missing:
+        raise FileNotFoundError(
+            "нет шард(-а) сплит-GGUF: %s" % ", ".join(missing))
+    reader = gguf.GGUFReader(shards[0])
     fields = reader.fields
 
     arch = _field_scalar(fields, "general.architecture")
@@ -190,23 +215,25 @@ def read_gguf_meta(path: str) -> GgufModel:
     block_count = int(block_count) if block_count is not None else 0
     nextn = _field_scalar(fields, "%s.nextn_predict_layers" % arch)
     nextn = int(nextn) if nextn is not None else 0
-    if block_count == 0:
-        # запасной путь: максимальный номер blk.N в файле
-        blocks = [int(m.group(1)) for m in (BLK_RE.match(str(t.name))
-                                            for t in reader.tensors) if m]
-        block_count = (max(blocks) + 1) if blocks else 0
 
     tensors = []
-    for t in reader.tensors:
-        shape = tuple(int(d) for d in t.shape)
-        n_elements = int(t.n_elements)
-        tensors.append(TensorInfo(
-            name=str(t.name),
-            ggml_type=str(t.tensor_type).rsplit(".", 1)[-1].lower(),
-            n_elements=n_elements,
-            n_bytes=int(t.n_bytes),
-            shape=shape,
-        ))
+    for i, shard in enumerate(shards):
+        shard_reader = reader if i == 0 else gguf.GGUFReader(shard)
+        for t in shard_reader.tensors:
+            shape = tuple(int(d) for d in t.shape)
+            n_elements = int(t.n_elements)
+            tensors.append(TensorInfo(
+                name=str(t.name),
+                ggml_type=str(t.tensor_type).rsplit(".", 1)[-1].lower(),
+                n_elements=n_elements,
+                n_bytes=int(t.n_bytes),
+                shape=shape,
+            ))
+
+    if block_count == 0:
+        # запасной путь: максимальный номер blk.N среди всех тензоров
+        blocks = [t.block for t in tensors if t.block is not None]
+        block_count = (max(blocks) + 1) if blocks else 0
 
     return GgufModel(path=path, arch=arch, block_count=block_count,
                      nextn_layers=nextn, tensors=tensors)
