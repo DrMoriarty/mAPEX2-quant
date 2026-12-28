@@ -17,15 +17,15 @@ import sys
 
 import pytest
 
-from mapex2.gguf_meta import GgufModel, TensorInfo, quant_bytes
+from mapex2.gguf_meta import GgufModel, TensorInfo, quant_bytes, read_gguf_meta
 from mapex2.groups import classify
-from mapex2.recipes import (TQ_ATTN_TYPE, TQ_D_TYPE, TQ_TYPE,
-                            ternary_fold_pattern, ternary_recipe,
-                            ternary_rules, ternary_type_file,
+from mapex2.recipes import (TQ_ATTN_TYPE, TQ_D_TYPE, TQ_FOLD_BLOCK_SIZE,
+                            TQ_FOLD_SIGN_MODE, TQ_TYPE, ternary_fold_pattern,
+                            ternary_recipe, ternary_rules, ternary_type_file,
                             tensor_type_file)
 from mapex2.tiers import TERNARY_TIER, compute_anchors
 from quantize_tier import IMATRIX_REQUIRED_TYPES, check_imatrix, \
-    ternary_supported
+    check_ternary_source, quantize_with_recipe, ternary_supported
 
 # Референс-файл из задачи-исследования (Ornith-1.5-35B-A3B, 40 блоков + MTP):
 # ровно эти 6 правил, в этом порядке.
@@ -180,6 +180,117 @@ def test_ternary_with_imatrix_passes(tmp_path):
     imatrix = tmp_path / "imatrix.gguf"
     imatrix.write_bytes(b"\x00")
     check_imatrix(recipe, str(imatrix))  # не падает
+
+
+# ------------------------------------------ уже сфолднутый источник (д) ----
+
+def _write_gguf(tmp_path, prism=None):
+    """Минимальный GGUF (без тензоров) с опциональными KV prism.hadamard.*."""
+    from mapex2.gguf_meta import _import_gguf
+    gguf = _import_gguf()
+    p = tmp_path / "mini.gguf"
+    w = gguf.GGUFWriter(str(p), arch="llama")
+    if prism:
+        for k, v in prism.items():
+            if isinstance(v, str):
+                w.add_string(k, v)
+            else:
+                w.add_uint32(k, v)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return p
+
+
+def test_read_gguf_meta_reads_prism_hadamard(tmp_path):
+    p = _write_gguf(tmp_path, {
+        "prism.hadamard.version": 1,
+        "prism.hadamard.block_size": 512,
+        "prism.hadamard.sign_mode": "identity",
+    })
+    ph = read_gguf_meta(str(p)).prism_hadamard
+    assert ph["prism.hadamard.version"] == 1
+    assert ph["prism.hadamard.block_size"] == 512
+    assert ph["prism.hadamard.sign_mode"] == "identity"
+
+
+def test_read_gguf_meta_without_prism_hadamard(tmp_path):
+    p = _write_gguf(tmp_path)
+    assert read_gguf_meta(str(p)).prism_hadamard == {}
+
+
+def _folded_model(block_size=TQ_FOLD_BLOCK_SIZE,
+                  sign_mode=TQ_FOLD_SIGN_MODE):
+    model = _ornith_like_model()
+    model.prism_hadamard = {
+        "prism.hadamard.version": 1,
+        "prism.hadamard.block_size": block_size,
+        "prism.hadamard.sign_mode": sign_mode,
+    }
+    return model
+
+
+def test_check_ternary_source_matching_params_skips_fold(capsys):
+    """Сфолднут с теми же block_size/sign_mode -> True, фолдинг пропущен."""
+    assert check_ternary_source(_folded_model(), "T15") is True
+    out = capsys.readouterr().out
+    assert "уже сфолднут" in out and "фолдинг пропущен" in out
+    assert "version=1" in out and "block_size=512" in out
+
+
+def test_check_ternary_source_mismatch_params_refuses(capsys):
+    """Сфолднут с другими параметрами (block_size=256) — отказ до квантизации."""
+    with pytest.raises(SystemExit) as e:
+        check_ternary_source(_folded_model(block_size=256), "T15")
+    assert e.value.code != 0
+    msg = str(e.value.code)
+    assert "block_size=256" in msg and "неприменим" in msg
+
+
+def test_check_ternary_source_mismatch_sign_mode_refuses():
+    with pytest.raises(SystemExit) as e:
+        check_ternary_source(_folded_model(sign_mode="sign-flip"), "T15")
+    assert "sign_mode=sign-flip" in str(e.value.code)
+
+
+def test_check_ternary_source_not_folded():
+    """Нет prism.hadamard.version — обычный путь (фолдинг)."""
+    assert check_ternary_source(_ornith_like_model(), "T15") is False
+
+
+def test_quantize_dry_run_already_folded_skips_fold(tmp_path, capsys):
+    """--dry-run на сфолднутом источнике: фолдинг не запускается, печатается
+    сообщение о пропуске, квантизация (dry-run) идёт как есть."""
+    p = _write_gguf(tmp_path, {
+        "prism.hadamard.version": 1,
+        "prism.hadamard.block_size": TQ_FOLD_BLOCK_SIZE,
+        "prism.hadamard.sign_mode": TQ_FOLD_SIGN_MODE,
+    })
+    quantizer = _make_quantizer(tmp_path, 'echo "quant size = 1.0 MiB"')
+    model = _ornith_like_model()
+    recipe = ternary_recipe(model, classify(model))
+    out_path = str(tmp_path / "out.gguf")
+    quantize_with_recipe(recipe, str(p), out_path, quantizer, dry_run=True)
+    out = capsys.readouterr().out
+    assert "фолдинг пропущен" in out
+    assert "gguf_hadamard_fold" not in out
+
+
+def test_quantize_dry_run_mismatch_params_refuses(tmp_path):
+    """--dry-run на сфолднутом с block_size=256 — отказ до квантизации."""
+    p = _write_gguf(tmp_path, {
+        "prism.hadamard.version": 1,
+        "prism.hadamard.block_size": 256,
+        "prism.hadamard.sign_mode": TQ_FOLD_SIGN_MODE,
+    })
+    quantizer = _make_quantizer(tmp_path, 'echo "quant size = 1.0 MiB"')
+    model = _ornith_like_model()
+    recipe = ternary_recipe(model, classify(model))
+    with pytest.raises(SystemExit) as e:
+        quantize_with_recipe(recipe, str(p), str(tmp_path / "out.gguf"),
+                             quantizer, dry_run=True)
+    assert e.value.code != 0
 
 
 # -------------------------------------------------- поддержка бинарника (г) ----

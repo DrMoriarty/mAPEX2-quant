@@ -228,6 +228,35 @@ def ternary_supported(quantizer: str, model_path: str) -> bool:
     return False
 
 
+def check_ternary_source(model, label: str) -> bool:
+    """Источник уже сфолднут WHT (есть prism.hadamard.version)?
+
+    Да: сверить prism.hadamard.block_size/sign_mode с параметрами тернарного
+    рецепта (TQ_FOLD_BLOCK_SIZE/TQ_FOLD_SIGN_MODE) — совпадают -> True
+    (фолдинг пропускается, квантизуется источник как есть), не совпадают ->
+    отказ до запуска квантизации: фолдинг с другими параметрами испортил бы
+    уже сфолднутую модель, а квантизовать её этим рецептом нельзя.
+    Нет ключа version -> False: обычный путь с фолдингом.
+    """
+    ph = model.prism_hadamard
+    version = ph.get("prism.hadamard.version")
+    if version is None:
+        return False
+    block_size = ph.get("prism.hadamard.block_size")
+    sign_mode = ph.get("prism.hadamard.sign_mode")
+    if block_size == TQ_FOLD_BLOCK_SIZE and sign_mode == TQ_FOLD_SIGN_MODE:
+        print("[%s] источник уже сфолднут (prism.hadamard.version=%s, "
+              "block_size=%s, sign_mode=%s) — фолдинг пропущен"
+              % (label, version, block_size, sign_mode))
+        return True
+    sys.exit(
+        "ошибка: источник уже сфолднут с другими параметрами WHT-фолдинга "
+        "(prism.hadamard.version=%s, block_size=%s, sign_mode=%s): тернарный "
+        "рецепт с block_size=%d/sign_mode=%s неприменим"
+        % (version, block_size, sign_mode,
+           TQ_FOLD_BLOCK_SIZE, TQ_FOLD_SIGN_MODE))
+
+
 def fold_for_ternary(quantizer: str, model_path: str, folded_path: str,
                      label: str = "тернарная ступень") -> None:
     """WHT-фолдинг исходника под тернарную квантизацию: блок Walsh–Hadamard
@@ -259,29 +288,35 @@ def quantize_with_recipe(recipe, model_path: str, out_path: str, quantizer: str,
     """Запуск llama-quantize по рецепту: временный tensor-type-file, команда,
     прогон. Для --dry-run возвращает вывод llama-quantize, иначе None.
 
-    Тернарный рецепт (recipe.ternary): перед квантизацией исходник
-    фолдуется WHT (временный файл, удаляется после прогона); при --dry-run
-    фолдинг пропускается — на расчёт размера не влияет.
+    Тернарный рецепт (recipe.ternary): если в метаданных источника уже есть
+    prism.hadamard.version (источник сфолднут), фолдинг пропускается —
+    квантизуется источник как есть (параметры фолдинга сверяются с рецептом,
+    несовпадение — отказ, см. check_ternary_source). Иначе перед квантизацией
+    исходник фолдуется WHT (временный файл, удаляется после прогона); при
+    --dry-run фолдинг пропускается — на расчёт размера не влияет.
 
     Отдельная функция — её же вызывает пакетный скрипт batch_quantize.py.
     """
     tier = recipe.tier
     folded = None
     src = model_path
-    if recipe.ternary and not dry_run:
-        fd, folded = tempfile.mkstemp(prefix="mapex2-ternary-folded.",
-                                      suffix=".gguf")
-        os.close(fd)
-        os.unlink(folded)  # путь под фолд-файл создаёт gguf_hadamard_fold
-        src = folded
+    if recipe.ternary:
         name = label if label is not None else \
             ("ступень %d" % tier if tier is not None else "тернарный рецепт")
-        try:
-            fold_for_ternary(quantizer, model_path, folded, label=name)
-        except BaseException:
-            if folded is not None and os.path.isfile(folded):
-                os.unlink(folded)
-            raise
+        already_folded = check_ternary_source(
+            read_gguf_meta(model_path), name)
+        if not already_folded and not dry_run:
+            fd, folded = tempfile.mkstemp(prefix="mapex2-ternary-folded.",
+                                          suffix=".gguf")
+            os.close(fd)
+            os.unlink(folded)  # путь под фолд-файл создаёт gguf_hadamard_fold
+            src = folded
+            try:
+                fold_for_ternary(quantizer, model_path, folded, label=name)
+            except BaseException:
+                if folded is not None and os.path.isfile(folded):
+                    os.unlink(folded)
+                raise
     fd, typefile = tempfile.mkstemp(
         prefix=("tier%d." % tier) if tier is not None else "tier.",
         suffix=".tensor-types.txt")

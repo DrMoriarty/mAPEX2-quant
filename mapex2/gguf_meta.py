@@ -15,8 +15,8 @@ GGML_QUANT_SIZES (block_size, type_size):
 import os
 import re
 import sys
-from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
 
 GGUF_PY_PATH_ENV = "MAPEX2_GGUF_PY"
 
@@ -76,6 +76,14 @@ NON_WEIGHT_TYPES = ("f32", "f64", "i8", "i16", "i32", "i64")
 
 BLK_RE = re.compile(r"blk\.(\d+)\.")
 
+# KV-ключи метаданных WHT-фолдинга (gguf_hadamard_fold): их наличие означает,
+# что модель уже сфолднута — повторный фолдинг испортил бы её.
+PRISM_HADAMARD_KEYS = (
+    "prism.hadamard.version",
+    "prism.hadamard.block_size",
+    "prism.hadamard.sign_mode",
+)
+
 # Сплит-GGUF (формат llama.cpp/unsloth): <base>-000NN-of-NNNNNN.gguf.
 # Весь KV-блок метаданных лежит в первом шарде (tensor_count = 0 в остальных),
 # тензоры распределены по всем шардам.
@@ -130,6 +138,8 @@ class GgufModel:
     block_count: int                 # blk.N в файле, включая MTP-слой
     nextn_layers: int                # <arch>.nextn_predict_layers (0 если нет)
     tensors: List[TensorInfo]
+    prism_hadamard: Dict[str, object] = field(default_factory=dict)
+    """Метаданные prism.hadamard.* (пусто — модель не фолдована)."""
 
     @property
     def base_block_count(self) -> int:
@@ -216,6 +226,9 @@ def read_gguf_meta(path: str) -> GgufModel:
     nextn = _field_scalar(fields, "%s.nextn_predict_layers" % arch)
     nextn = int(nextn) if nextn is not None else 0
 
+    prism_hadamard = {k: v for k in PRISM_HADAMARD_KEYS
+                      if (v := _field_scalar(fields, k)) is not None}
+
     tensors = []
     for i, shard in enumerate(shards):
         shard_reader = reader if i == 0 else gguf.GGUFReader(shard)
@@ -236,4 +249,5 @@ def read_gguf_meta(path: str) -> GgufModel:
         block_count = (max(blocks) + 1) if blocks else 0
 
     return GgufModel(path=path, arch=arch, block_count=block_count,
-                     nextn_layers=nextn, tensors=tensors)
+                     nextn_layers=nextn, tensors=tensors,
+                     prism_hadamard=prism_hadamard)
