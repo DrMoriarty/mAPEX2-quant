@@ -11,6 +11,10 @@
 Оценка размера рецепта — по блочной структуре типов GGML_QUANT_SIZES, без
 деквантизации и без запуска llama-quantize.
 
+Квантуемый вес MTP/NextN-слоя — по политике ступени («простая схема»):
+bf16 (исходный тип, pinned) до T6, q6_k с T7, q4_k с T12, тир 15 —
+тернарный рецепт (см. MTP_POLICY_TYPES, ternary_recipe).
+
 Эмиссия: recipe JSON, tensor-type-file для `llama-quantize --tensor-type-file`
 (строки ``^tensor_name$=ggml_type`` — имена экранированы и анкорены, т.к.
 инструмент сопоставляет их regex_search'ом подстрочно) и rules-файл для
@@ -85,6 +89,33 @@ TIER_TEMPLATES = {
          "shexp": "iq3_s", "embed": "iq3_s"},
 }
 
+# ------------------------------------------------- политика MTP/NextN ----
+# («простая схема», решение пользователя): тип всего квантуемого веса
+# MTP-блока целиком (эксперты, attn, shexp, eh_proj — без исключений для
+# мелких тензоров) по ступеням:
+#   1–6   — MTP остаётся в исходном типе файла (pinned);
+#   7–11  — весь квантуемый вес MTP — q6_k;
+#   12–14 — q4_k;
+#   15    — тернарный рецепт: эксперты PTQ1_0 + остальное Q4_K
+#           (ternary_rules, без изменений).
+# Тип задаёт только ступень — подгонки под размер нет. Якоря S_min/S_max
+# (tiers.compute_anchors) по-прежнему считают MTP по фактическому размеру
+# исходного файла и не меняются.
+MTP_POLICY_TYPES = {
+    7: "q6_k", 8: "q6_k", 9: "q6_k", 10: "q6_k", 11: "q6_k",
+    12: "q4_k", 13: "q4_k", 14: "q4_k",
+}
+
+
+def mtp_policy_type(tier: int) -> Optional[str]:
+    """Тип квантуемого веса MTP/NextN-слоя для ступени tier.
+
+    None — политика «pinned в исходном типе» (ступени 1–6); ступень 15 —
+    тернарный рецепт (ternary_recipe), здесь не участвует.
+    """
+    return MTP_POLICY_TYPES.get(tier)
+
+
 # Ключ шаблона -> ключ вёдра (для нераспанованных групп шаблон тот же).
 _TEMPLATE_KEY_OF_BUCKET = {
     "attn:edge": "attn_edge", "attn:mid": "attn_mid", "attn": "attn_mid",
@@ -101,8 +132,12 @@ class Recipe:
     max_bytes: int                      # S_max: вся модель в q8_0
     assignment: Dict[str, str]          # ключ вёдра -> ggml-тип
     unit_bytes: Dict[str, int]          # ключ вёдра -> байты в назначенном типе
-    fixed_bytes: int                    # F32/MTP/вне групп — постоянная часть
+    fixed_bytes: int                    # F32/MTP (ступени 1–6)/вне групп
     estimated_bytes: int
+    mtp: Dict[str, str] = field(default_factory=dict)
+    """Квантуемый вес MTP-блока в типе политики (ступени 7–14): имя->тип.
+    Пусто на ступенях 1–6 (MTP в pinned) и в тернарном рецепте."""
+    mtp_bytes: int = 0                  # байты recipe.mtp в назначенных типах
     buckets: Dict[str, List[str]] = field(default_factory=list)  # key->имена
     pinned: Dict[str, str] = field(default_factory=dict)  # имя->исходный тип
     ternary: bool = False               # тернарный рецепт (Prism PTQ1_0)
@@ -157,6 +192,12 @@ def fit_recipe(model: GgufModel, min_bytes: int, max_bytes: int, tier: int,
 
     15 ступеней сами держат рабочий диапазон размеров; предсказанный размер
     рецепта — только оценка, типы вёдер она не двигает.
+
+    Квантуемый вес MTP/NextN-слоя — по политике ступени (MTP_POLICY_TYPES):
+    ступени 1–6 закреплены в исходном типе (pinned), 7–11 — q6_k,
+    12–14 — q4_k; байты считаются по блочной структуре типа с учётом
+    fallback'а llama-quantize (mapex2/fallback.py). Ступень 15 — тернарный
+    рецепт (ternary_recipe).
     """
     if cls is None:
         cls = classify(model)
@@ -164,12 +205,28 @@ def fit_recipe(model: GgufModel, min_bytes: int, max_bytes: int, tier: int,
     if not _invariants_ok(assignment):
         raise ValueError("шаблон ступени нарушает инварианты")
 
-    fixed_bytes = sum(t.n_bytes for t in cls.fixed)
-    # Закрепление исходного типа: квантуемые тензоры вне вёдер (MTP/NextN,
-    # вне групп) остаются в типе исходного файла (AGENTS.md: «MTP/NextN-слой
-    # не квантуется»); попадают в tensor-type_file явно — иначе позиционный
-    # q8_0 деградировал бы их (fixed_bytes уже учтён по фактическим байтам).
-    pinned = {t.name: t.ggml_type for t in cls.fixed if t.quantizable}
+    mtp = model.mtp_blocks
+    mtp_ty = MTP_POLICY_TYPES.get(tier)
+    pinned: Dict[str, str] = {}
+    mtp_assignment: Dict[str, str] = {}
+    mtp_bytes = 0
+    fixed_bytes = 0
+    for t in cls.fixed:
+        if not t.quantizable:
+            fixed_bytes += t.n_bytes
+        elif t.block in mtp and mtp_ty is not None:
+            # Политика ступени: весь квантуемый вес MTP-блока в типе политики
+            # (размер — по блочной структуре, с учётом fallback'а).
+            mtp_assignment[t.name] = mtp_ty
+            mtp_bytes += tensor_bytes(model.arch, t.name, t.n_elements, mtp_ty)
+        else:
+            # Закрепление исходного типа: квантуемые тензоры вне вёдер (MTP на
+            # ступенях 1–6, вне групп) остаются в типе исходного файла
+            # («MTP: bf16 до T6, q6_k с T7, q4_k с T12, тир 15 — тернарный»);
+            # попадают в tensor-type-file явно — иначе позиционный q8_0
+            # деградировал бы их (fixed_bytes уже учтён по фактическим байтам).
+            pinned[t.name] = t.ggml_type
+            fixed_bytes += t.n_bytes
     unit_bytes_map = {k: unit_type_bytes(cls, k, ty)
                       for k, ty in assignment.items()}
     buckets = {k: [t.name for t in cls.buckets[k].tensors]
@@ -177,7 +234,9 @@ def fit_recipe(model: GgufModel, min_bytes: int, max_bytes: int, tier: int,
     return Recipe(tier=tier, min_bytes=min_bytes, max_bytes=max_bytes,
                   assignment=assignment,
                   unit_bytes=unit_bytes_map, fixed_bytes=fixed_bytes,
-                  estimated_bytes=fixed_bytes + sum(unit_bytes_map.values()),
+                  mtp=mtp_assignment, mtp_bytes=mtp_bytes,
+                  estimated_bytes=fixed_bytes + mtp_bytes
+                  + sum(unit_bytes_map.values()),
                   buckets=buckets, pinned=pinned)
 
 
@@ -367,6 +426,8 @@ def recipe_to_dict(recipe: Recipe) -> dict:
         "max_bytes": recipe.max_bytes,
         "fixed_bytes": recipe.fixed_bytes,
         "pinned": dict(recipe.pinned),
+        "mtp": dict(recipe.mtp),
+        "mtp_bytes": recipe.mtp_bytes,
         "assignment": dict(recipe.assignment),
         "ternary_rules": [["%s" % p, t] for p, t in recipe.ternary_rules]
         if recipe.ternary else [],
@@ -400,16 +461,21 @@ def tensor_type_file(recipe: Recipe) -> str:
     анкорено — совпадает только с самим собой, см. _anchored).
 
     Помимо вёдер рецепта выписываются закреплённые тензоры recipe.pinned
-    (квантуемые тензоры вне вёдер — MTP/NextN-слой и прочие вне групп) со
-    своими исходными ggml-типами: не покрытый файлом тензор llama-quantize
-    деградировал бы в позиционный q8_0. Тензоры f32/прочих NON_WEIGHT_TYPES
-    не квантизуются — строк для них не нужно.
+    (квантуемые тензоры вне вёдер — MTP-слой на ступенях 1–6 и прочие вне
+    групп) со своими исходными ggml-типами, а на ступенях 7–14 — квантуемый
+    вес MTP-блока recipe.mtp в типе политики (те же анкоренные строки:
+    «MTP: bf16 до T6, q6_k с T7, q4_k с T12, тир 15 — тернарный»). Не
+    покрытый файлом тензор llama-quantize деградировал бы в позиционный
+    q8_0. Тензоры f32/прочих NON_WEIGHT_TYPES не квантизуются — строк для
+    них не нужно.
     """
     if recipe.ternary:
         return "".join("%s=%s\n" % (pat, ty)
                        for pat, ty in recipe.ternary_rules)
     lines = []
     for name, ty in sorted(recipe.pinned.items()):
+        lines.append("%s=%s" % (_anchored(name), ty))
+    for name, ty in sorted(recipe.mtp.items()):
         lines.append("%s=%s" % (_anchored(name), ty))
     for key in sorted(recipe.buckets):
         ty = recipe.assignment[key]
@@ -429,8 +495,12 @@ def rules_file(recipe: Recipe, variants_dir: str = ".") -> str:
     анкорены (^...$) и перечисляют блоки вёдра явно: сопоставление у
     инструмента подстрочное (regex_search) — без якорей generic-тело
     «(?:token_embd|output)\.weight» embed-вёдра подстрочно совпало бы с
-    attn_output-тензором вне рецепта, а «blk\.\d+» захватило бы MTP-блок
-    (вне квантизации).
+    attn_output-тензором вне рецепта, а «blk\.\d+» захватило бы MTP-блок.
+
+    Квантуемый вес MTP-блока на ступенях 7–14 (recipe.mtp) покрывается
+    специфичным анкоренным правилом «^blk\.<mtp>\..*$» с типом политики,
+    размещённым ПЕРЕД generic-правилами (первый совпавший выигрывает);
+    на ступенях 1–6 MTP в rules не попадает — остаётся в базовом типе.
     """
     blk_re = re.compile(r"blk\.(\d+)\.")
 
@@ -450,6 +520,14 @@ def rules_file(recipe: Recipe, variants_dir: str = ".") -> str:
         else:
             generic.append(("^%s$" % body, ty))
     lines = []
+    if recipe.mtp:
+        # Политика MTP (ступени 7–14): один анкоренный catch-all на все
+        # MTP-блоки, до всех правил вёдер (первый совпавший выигрывает).
+        mtp_blocks = sorted({int(m.group(1)) for n in recipe.mtp
+                             if (m := blk_re.match(n))})
+        ty = next(iter(recipe.mtp.values()))
+        lines.append("%s %s/%s.gguf" % (_block_pattern(mtp_blocks, ".*"),
+                                        variants_dir.rstrip("/"), ty))
     for pat, ty in specific + generic:
         lines.append("%s %s/%s.gguf" % (pat, variants_dir.rstrip("/"), ty))
     return "\n".join(lines) + "\n"

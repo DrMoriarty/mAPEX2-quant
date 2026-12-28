@@ -64,14 +64,20 @@ def build_parser() -> argparse.ArgumentParser:
 def type_distribution(model, recipe, cls) -> list:
     """[(тип, байты)] — квантуемый вес в назначенных рецептом типах (с учётом
     fallback'а llama-quantize — физические типы итогового файла), тензоры вне
-    квантизации (F32, MTP) — в исходном типе файла."""
+    вёдер — в исходном типе файла, кроме квантуемого веса MTP-блока на
+    ступенях 7–14 (политика ступени, recipe.mtp)."""
     dist = {}
     for key, ty in recipe.assignment.items():
         for t in cls.buckets[key].tensors:
             pty = physical_type(model.arch, t.name, ty)
             dist[pty] = dist.get(pty, 0) + quant_bytes(t.n_elements, pty)
     for t in cls.fixed:
-        dist[t.ggml_type] = dist.get(t.ggml_type, 0) + t.n_bytes
+        ty = recipe.mtp.get(t.name)
+        if ty is not None:
+            pty = physical_type(model.arch, t.name, ty)
+            dist[pty] = dist.get(pty, 0) + quant_bytes(t.n_elements, pty)
+        else:
+            dist[t.ggml_type] = dist.get(t.ggml_type, 0) + t.n_bytes
     return sorted(dist.items(), key=lambda kv: -kv[1])
 
 
@@ -83,6 +89,9 @@ def group_distribution(recipe, cls) -> list:
         dist[g] = dist.get(g, 0) + recipe.unit_bytes[key]
     if recipe.fixed_bytes:
         dist[FIXED_GROUP_LABEL] = dist.get(FIXED_GROUP_LABEL, 0) + recipe.fixed_bytes
+    if recipe.mtp_bytes:
+        # квантуемый вес MTP-блока (ступени 7–14) — вне групп
+        dist[FIXED_GROUP_LABEL] = dist.get(FIXED_GROUP_LABEL, 0) + recipe.mtp_bytes
     order = [g for g in GROUP_ORDER if g in dist]
     order += [g for g in sorted(dist) if g not in order]
     return [(g, dist[g]) for g in order]
@@ -149,9 +158,15 @@ def main(argv=None) -> int:
             print("  %-14s %-8s %-9s %14d %7s %9d"
                   % (key, cls.buckets[key].group, ty, b, _pct(b, est),
                      len(recipe.buckets[key])))
+        n_fixed = len(cls.fixed) - len(recipe.mtp)
         print("  %-14s %-8s %-9s %14d %7s %9d"
-              % ("(fixed)", "-", "F32/MTP", recipe.fixed_bytes,
-                 _pct(recipe.fixed_bytes, est), len(cls.fixed)))
+              % ("(fixed)", "-", "F32/иное", recipe.fixed_bytes,
+                 _pct(recipe.fixed_bytes, est), n_fixed))
+        if recipe.mtp:
+            print("  %-14s %-8s %-9s %14d %7s %9d"
+                  % ("(mtp)", "-", "/".join(sorted(set(recipe.mtp.values()))),
+                     recipe.mtp_bytes, _pct(recipe.mtp_bytes, est),
+                     len(recipe.mtp)))
     return 0
 
 

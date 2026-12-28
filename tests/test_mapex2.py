@@ -31,7 +31,8 @@ from mapex2 import (GB, N_TIERS, SEVERITY_CHAIN, classify, compute_anchors,
 from mapex2.groups import (ATTN_BUCKETS, EXPERT_BUCKETS, INVARIANT_PAIRS,
                            SEVERITY_RANK)
 from mapex2.recipes import (TIER_TEMPLATES, build_all_tiers,
-                            check_monotonicity, template_assignment)
+                            check_monotonicity, template_assignment,
+                            ternary_recipe)
 from mapex2.tiers import model_type_bytes
 
 import functools
@@ -118,6 +119,8 @@ def test_mtp_layers_excluded():
     model = _synthetic_model(n_blocks=41, nextn=1)
     cls = classify(model)
     all_bucket_tensors = {t.name for b in cls.buckets.values() for t in b.tensors}
+    # MTP-блок (последний) не входит в вёдра ни на какой ступени: его тип
+    # задаёт политика ступени (см. test_mtp_policy_by_tier), а не шаблон
     assert not any(name.startswith("blk.40.") for name in all_bucket_tensors)
 
 
@@ -126,8 +129,10 @@ def test_tensor_type_file_anchors_and_pins_mtp():
     рецепта не совпадают regex_search'ом с чужими тензорами (регрессия:
     «output.weight=iq1_s» embed-вёдра подстрочно совпадала с MTP-тензором
     «blk.40.attn_output.weight» и навязывала ему iq1_s, требующий imatrix —
-    Tier 15 падал). Квантуемые тензоры MTP-блока закреплены в файле со
-    своим исходным типом (иначе позиционный q8_0 деградировал бы их).
+    Tier 15 падал). Шаблонный рецепт ступени 15 (как и ступени 1–6) держит
+    квантуемый вес MTP-блока в исходном типе: строки закрепления в файле
+    (иначе позиционный q8_0 деградировал бы его); тернарный рецепт
+    (ternary_recipe) квантизует MTP по своим правилам — другой тест.
     """
     import re
     model = _synthetic_model(n_blocks=41, nextn=1)
@@ -153,6 +158,86 @@ def test_tensor_type_file_anchors_and_pins_mtp():
             assert hit == [t.ggml_type], (t.name, hit)
         else:
             assert not hit, (t.name, hit)
+
+
+def test_mtp_policy_by_tier():
+    """Политика типа MTP/NextN-слоя по тирам («простая схема»):
+    ступени 1–6 — pinned в исходном типе (и вне вёдер); 7–11 — весь
+    квантуемый вес MTP q6_k; 12–14 — q4_k; 15 — тернарный рецепт
+    (эксперты MTP PTQ1_0, остальное Q4_K). Оценка размера на 7+ учитывает
+    MTP-байты по блочной структуре типа политики."""
+    import re
+    model = _synthetic_model(n_blocks=41, nextn=1)
+    cls = classify(model)
+    mn, mx = compute_anchors(model, cls)
+    mtp_quant = [t for t in model.tensors
+                 if t.name.startswith("blk.40.") and t.quantizable]
+    assert mtp_quant  # в синтетике у MTP есть квантуемый вес
+
+    # ступени 1–6: pinned в исходном типе, в mtp-полях пусто
+    for tier in (1, 5, 6):
+        r = fit_recipe(model, mn, mx, tier=tier, cls=cls)
+        assert r.mtp == {} and r.mtp_bytes == 0, tier
+        mtp_pinned = {n: ty for n, ty in r.pinned.items()
+                      if n.startswith("blk.40.")}
+        assert mtp_pinned, tier
+        assert set(mtp_pinned.values()) == {"bf16"}, tier
+        # на tier 1 оценка совпадает с S_max (всё, включая MTP, в q8_0
+        # нельзя: MTP pinned — оценка = S_max по определению якорей)
+        if tier == 1:
+            assert r.estimated_bytes == mx
+
+    # ступень 7: весь квантуемый вес MTP — q6_k, вне pinned
+    r7 = fit_recipe(model, mn, mx, tier=7, cls=cls)
+    assert set(r7.mtp) == {t.name for t in mtp_quant}
+    assert set(r7.mtp.values()) == {"q6_k"}
+    assert not any(n.startswith("blk.40.") for n in r7.pinned)
+    assert r7.mtp_bytes == sum(quant_bytes(t.n_elements, "q6_k")
+                               for t in mtp_quant)
+    assert r7.estimated_bytes == (r7.fixed_bytes + r7.mtp_bytes
+                                  + sum(r7.unit_bytes.values()))
+
+    # ступень 12: q4_k
+    r12 = fit_recipe(model, mn, mx, tier=12, cls=cls)
+    assert set(r12.mtp.values()) == {"q4_k"}
+    assert r12.mtp_bytes == sum(quant_bytes(t.n_elements, "q4_k")
+                                for t in mtp_quant)
+
+    # tensor_type_file: на tier 7 нет pinned-строк для MTP, каждая строка
+    # MTP-тензора — анкоренная с типом политики
+    lines = [line.split("=", 1)
+             for line in tensor_type_file(r7).strip().splitlines()]
+    for t in mtp_quant:
+        hits = [ty for pat, ty in lines if re.fullmatch(pat, t.name)]
+        assert hits == ["q6_k"], (t.name, hits)
+    for pat, ty in lines:
+        if re.search(pat, "blk.40.attn_q.weight"):
+            assert ty == "q6_k" and pat.startswith("^blk\\.40\\."), (pat, ty)
+
+    # rules_file на tier 7: специфичное анкоренное правило MTP перед
+    # generic-правилами, тип политики
+    rules = []
+    for line in rules_file(r7, "/store").strip().splitlines():
+        pat, path = line.split()
+        rules.append((re.compile(pat), path.rsplit("/", 1)[-1][:-5]))
+    first_mtp_hit = next(rx for rx, _ in rules
+                         if rx.search("blk.40.ffn_gate_exps.weight"))
+    for t in mtp_quant:
+        hits = [ty for rx, ty in rules if rx.fullmatch(t.name)]
+        assert hits == ["q6_k"], (t.name, hits)
+    assert rules[0][0].pattern.startswith("^blk\\.(?:40)\\.")
+    assert first_mtp_hit.pattern.startswith("^blk\\.(?:40)\\.")
+    # на tier 5 MTP в rules не попадает (остаётся в base)
+    r5 = fit_recipe(model, mn, mx, tier=5, cls=cls)
+    for line in rules_file(r5, "/store").strip().splitlines():
+        assert not re.search(line.split()[0], "blk.40.attn_q.weight")
+
+    # ступень 15: тернарный рецепт — MTP-правила PTQ1_0/Q4_K как раньше
+    tr = ternary_recipe(model, cls, mn, mx)
+    assert tr.ternary_rules[0] == (
+        r"^blk\.40\.ffn_(gate|up|down)_exps\.weight", "ptq1_0")
+    assert tr.ternary_rules[1] == (r"^blk\.40\..*", "q4_k")
+    assert tr.mtp == {} and tr.pinned == {}
 
 
 def test_rules_file_anchored_generic_patterns():
@@ -446,17 +531,30 @@ def test_build_all_tiers_synthetic_no_warning(capsys):
 
 @pytest.mark.parametrize("model_kind", ["mellum", "ornith"])
 def test_build_all_tiers_reference_models_no_warning(model_kind, capsys):
-    """Референс-модели: предупреждений нет, размеры не возрастают с номером
-    ступени, раскладки соседних ступеней различаются."""
+    """Референс-модели: размеры не возрастают с номером ступени, раскладки
+    соседних ступеней различаются. Для модели с MTP-слоем (Ornith) ожидаема
+    ровно одна инверсия 14→15: по политике ступеней 7–14 MTP квантуется
+    (на T14 — q4_k), а шаблонный Tier 15 держит MTP в исходном типе
+    (фактическая ступень 15 — тернарный рецепт с фиксированным размером
+    ~8.50 ГиБ, из диапазона проверки исключён намеренно). У модели без
+    MTP (Mellum) предупреждений нет."""
     if model_kind == "mellum":
         model, cls = _mellum()
+        expect_inversion = False
     else:
         model, cls = _ornith()
+        expect_inversion = True
     mn, mx = compute_anchors(model, cls)
     recipes = build_all_tiers(model, mn, mx, cls=cls)
-    assert capsys.readouterr().err == ""
+    err = capsys.readouterr().err
     sizes = [r.estimated_bytes for r in recipes]
-    assert all(a >= b for a, b in zip(sizes, sizes[1:])), sizes
+    if expect_inversion:
+        assert "инверсия" in err and "ступени 15" in err and "ступени 14" in err
+        # вёдра шаблонных ступеней 1..14 монотонны по размеру
+        assert all(a >= b for a, b in zip(sizes[:14], sizes[1:14])), sizes
+    else:
+        assert err == ""
+        assert all(a >= b for a, b in zip(sizes, sizes[1:])), sizes
     for a, b in zip(recipes, recipes[1:]):
         assert a.assignment != b.assignment, (a.tier, b.tier)
 

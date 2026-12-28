@@ -11,7 +11,9 @@
 
 Всё прочее (роутер, нормы, ssm_conv1d, ssm_a/dt) — F32, не квантуется,
 вне модели. MTP/NextN-слой (число слоёв — ``<arch>.nextn_predict_layers``)
-тоже вне квантизации.
+тоже вне вёдер: его квантуемый вес квантуется по политике ступени
+(mapex2/recipes.py, MTP_POLICY_TYPES): bf16 (исходный тип, pinned) до T6,
+q6_k с T7, q4_k с T12, тир 15 — тернарный рецепт.
 
 Внутри групп выделены юниты-вёдра (гранулярность рецепта):
   exps_gu / exps_d — head (первые 20% блоков) + tail;
@@ -98,7 +100,7 @@ class Bucket:
 class Classification:
     model: GgufModel
     buckets: Dict[str, Bucket]          # ключ вёдра -> Bucket
-    fixed: List[TensorInfo]             # вне квантизации (F32, MTP, вне групп)
+    fixed: List[TensorInfo]             # вне вёдер (F32, MTP, вне групп)
 
     @property
     def quantized_tensors(self) -> List[TensorInfo]:

@@ -148,7 +148,8 @@ class GgufModel:
 
     @property
     def mtp_blocks(self) -> set:
-        """Блоки MTP/NextN — вне квантизации (BF16/F32, грузятся из базы)."""
+        """Блоки MTP/NextN — вне вёдер (грузятся из базы; их квантуемый вес
+        квантуется по политике ступени — recipes.MTP_POLICY_TYPES)."""
         return set(range(self.base_block_count, self.block_count))
 
     def tensor(self, name: str) -> Optional[TensorInfo]:

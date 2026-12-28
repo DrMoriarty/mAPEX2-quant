@@ -81,8 +81,15 @@ def main(argv=None):
         group_bytes[g] = group_bytes.get(g, 0) + n
         print("%-14s %-8s %-9s %10d %8d" %
               (key, g, ty, n, len(recipe.buckets[key])))
+    n_fixed = len(cls.fixed) - len(recipe.mtp)
     print("%-14s %-8s %-9s %10d %8d" %
-          ("(fixed)", "-", "F32/MTP", recipe.fixed_bytes, len(cls.fixed)))
+          ("(fixed)", "-", "F32/иное", recipe.fixed_bytes, n_fixed))
+    if recipe.mtp:
+        # Политика MTP (ступени 7–14): квантуемый вес MTP-блока в типе
+        # политики; на ступенях 1–6 он внутри (fixed) в исходном типе.
+        print("%-14s %-8s %-9s %10d %8d" %
+              ("(mtp)", "-", "/".join(sorted(set(recipe.mtp.values()))),
+               recipe.mtp_bytes, len(recipe.mtp)))
     if args.breakdown:
         print()
         print("по группам (в назначенных типах):")
