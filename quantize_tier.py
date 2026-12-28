@@ -20,21 +20,24 @@ regex_search'ом подстрочно, без якорей «output.weight=iq1_
 
 Ступень 15 — тернарный квант («ternary v2», Prism PTQ1_0): фиксированный
 рецепт (gate/up эксперты -> PTQ1_0, down-эксперты -> IQ2_XXS, attn/ssm/
-shexp/embed -> Q4_K, MTP-слой -> эксперты PTQ1_0 + остальное Q4_K). Перед
-квантизацией исходник фолдуется блоком Walsh–Hadamard
-(gguf.scripts.gguf_hadamard_fold из репозитория llama.cpp — путь к gguf-py
-берётся из MAPEX2_GGUF_PY или из каталога бинарника --bin): PTQ1_0 требует
-метаданных prism.hadamard.*. Бинарник без поддержки PTQ1_0 (dry-run с этим
-типом падает) — предупреждение и отказ ступени с ненулевым кодом: обычная
-llama.cpp модель с PTQ1_0 считает неправильно. Тернарная ступень требует
---imatrix (PTQ1_0 и IQ2_XXS — imatrix-обязательные).
+shexp/embed -> Q4_K, MTP-слой -> эксперты PTQ1_0 + остальное Q4_K).
+Фолдинг выполняется на лету самим llama-quantize: в его команду добавляются
+--fold=<паттерн экспертов базовых блоков> --fold-block-size 512 (встроенный
+FWHT, identity-знаки, метаданные prism.hadamard.* пишутся бинарником; если
+источник уже сфолднут — флаги не добавляются, квантизуется как есть).
+Бинарник без поддержки PTQ1_0 (dry-run с этим типом падает) — предупреждение
+и отказ ступени с ненулевым кодом: обычная llama.cpp модель с PTQ1_0 считает
+неправильно. Тернарная ступень требует --imatrix (PTQ1_0 и IQ2_XXS —
+imatrix-обязательные).
 
 Если рецепт содержит imatrix-обязательные типы (ptq1_0, iq2_xxs, iq2_xs,
 iq3_xxs, iq1_m, iq1_s, а также q2_k по регламенту проекта), а --imatrix не
 задан — скрипт отказывает ДО запуска квантизации: квант без imatrix не
 создаётся никогда. --dry-run передаёт --dry-run в llama-quantize: печатается
 предсказанный mapex2 размер и итоговый размер llama-quantize, файл не
-создаётся (фолдинг при --dry-run не выполняется — на размер не влияет).
+создаётся; флаги --fold/--fold-block-size при --dry-run передаются наравне —
+фолдинг на размер тензора не влияет, но dry-run проверяет, что бинарник
+принимает команду целиком).
 """
 import argparse
 import os
@@ -44,7 +47,7 @@ import subprocess
 import sys
 import tempfile
 
-from mapex2.gguf_meta import GGUF_PY_PATH_ENV, read_gguf_meta
+from mapex2.gguf_meta import read_gguf_meta
 from mapex2.groups import classify
 from mapex2.recipes import (TQ_FOLD_BLOCK_SIZE, TQ_FOLD_SIGN_MODE, TQ_TYPE,
                             fit_recipe, ternary_recipe,
@@ -153,7 +156,7 @@ def check_imatrix(recipe, imatrix_path: str) -> None:
 def run_quantize(cmd: list, dry_run: bool):
     """Запуск llama-quantize; для --dry-run возвращает его вывод."""
     if dry_run:
-        proc = subprocess.run(cmd, text=True,
+        proc = subprocess.run(cmd, text=True, errors="replace",
                               stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT)
         sys.stdout.write(proc.stdout)
@@ -184,35 +187,14 @@ def prepare_recipe(model_path: str, tier: int):
     return model, cls, recipe
 
 
-def resolve_gguf_py(quantizer: str) -> str:
-    """Каталог gguf-py репозитория llama.cpp (для gguf.scripts.*): из
-    MAPEX2_GGUF_PY, иначе — соседний с бинарником чекаут
-    (<bin>/../../gguf-py)."""
-    env = os.environ.get(GGUF_PY_PATH_ENV)
-    candidates = []
-    if env:
-        candidates.append(env)
-    # <репозиторий>/build/bin/llama-quantize -> <репозиторий>/gguf-py
-    root = os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.abspath(quantizer))))
-    candidates.append(os.path.join(root, "gguf-py"))
-    for cand in candidates:
-        if os.path.isfile(os.path.join(
-                cand, "gguf", "scripts", "gguf_hadamard_fold.py")):
-            return cand
-    sys.exit("ошибка: не найден gguf.scripts.gguf_hadamard_fold (нужен для "
-             "WHT-фолдинга тернарной ступени): задайте %s=<путь к каталогу "
-             "gguf-py репозитория llama.cpp> или положите бинарники рядом с "
-             "чек-outом (репозиторий/gguf-py)" % GGUF_PY_PATH_ENV)
-
-
 def ternary_supported(quantizer: str, model_path: str) -> bool:
     """Поддерживает ли бинарник llama-quantize тип PTQ1_0: dry-run с позиционным
     типом ptq1_0 — бинарник без Prism-типов падает на разборе имени типа."""
     probe_out = model_path + ".ptq1_0-probe.gguf"
     cmd = [quantizer, "--dry-run", model_path, probe_out, TQ_TYPE]
     try:
-        proc = subprocess.run(cmd, text=True, stdout=subprocess.PIPE,
+        proc = subprocess.run(cmd, text=True, errors="replace",
+                              stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, timeout=600)
     except (OSError, subprocess.TimeoutExpired) as e:
         print("предупреждение: проверка PTQ1_0 не удалась (%s)" % e,
@@ -236,7 +218,8 @@ def check_ternary_source(model, label: str) -> bool:
     (фолдинг пропускается, квантизуется источник как есть), не совпадают ->
     отказ до запуска квантизации: фолдинг с другими параметрами испортил бы
     уже сфолднутую модель, а квантизовать её этим рецептом нельзя.
-    Нет ключа version -> False: обычный путь с фолдингом.
+    Нет ключа version -> False: обычный путь — фолд-on-quantize (флаги
+    --fold/--fold-block-size в команде llama-quantize).
     """
     ph = model.prism_hadamard
     version = ph.get("prism.hadamard.version")
@@ -257,31 +240,6 @@ def check_ternary_source(model, label: str) -> bool:
            TQ_FOLD_BLOCK_SIZE, TQ_FOLD_SIGN_MODE))
 
 
-def fold_for_ternary(quantizer: str, model_path: str, folded_path: str,
-                     label: str = "тернарная ступень") -> None:
-    """WHT-фолдинг исходника под тернарную квантизацию: блок Walsh–Hadamard
-    по экспертам базовых блоков (gguf.scripts.gguf_hadamard_fold, режим
-    identity — без знаковой компенсации), пишет метаданные prism.hadamard.*.
-    Без фолдинга PTQ1_0 запрещён: модель с Prism-типом без prism.hadamard.*
-    считается неправильно."""
-    gguf_py = resolve_gguf_py(quantizer)
-    model = read_gguf_meta(model_path)
-    pattern = ternary_fold_pattern(model)
-    env = dict(os.environ, PYTHONPATH=gguf_py)
-    cmd = [sys.executable, "-m", "gguf.scripts.gguf_hadamard_fold",
-           model_path, folded_path, pattern,
-           "--block-size", str(TQ_FOLD_BLOCK_SIZE),
-           "--sign-mode", TQ_FOLD_SIGN_MODE]
-    print()
-    print("[%s] WHT-фолдинг (prism.hadamard.*): PYTHONPATH=%s %s"
-          % (label, gguf_py, " ".join(cmd)))
-    sys.stdout.flush()
-    proc = subprocess.run(cmd, env=env)
-    if proc.returncode != 0 or not os.path.isfile(folded_path):
-        sys.exit("ошибка: WHT-фолдинг не удался (rc=%d), фолд-файл: %s"
-                 % (proc.returncode, folded_path))
-
-
 def quantize_with_recipe(recipe, model_path: str, out_path: str, quantizer: str,
                          imatrix: str = None, dry_run: bool = False,
                          label: str = None) -> str:
@@ -289,34 +247,25 @@ def quantize_with_recipe(recipe, model_path: str, out_path: str, quantizer: str,
     прогон. Для --dry-run возвращает вывод llama-quantize, иначе None.
 
     Тернарный рецепт (recipe.ternary): если в метаданных источника уже есть
-    prism.hadamard.version (источник сфолднут), фолдинг пропускается —
-    квантизуется источник как есть (параметры фолдинга сверяются с рецептом,
-    несовпадение — отказ, см. check_ternary_source). Иначе перед квантизацией
-    исходник фолдуется WHT (временный файл, удаляется после прогона); при
-    --dry-run фолдинг пропускается — на расчёт размера не влияет.
+    prism.hadamard.version (источник сфолднут), флаги фолдинга не добавляются
+    — квантизуется источник как есть (параметры фолдинга сверяются с
+    рецептом, несовпадение — отказ, см. check_ternary_source). Иначе
+    используется встроенный fold-on-quantize бинарника: в команду добавляются
+    --fold=<паттерн экспертов базовых блоков> и --fold-block-size (FWHT с
+    identity-знаками прямо перед квантизацией, метаданные prism.hadamard.*
+    пишет сам llama-quantize); флаги передаются и при --dry-run — на размер
+    тензора фолдинг не влияет.
 
     Отдельная функция — её же вызывает пакетный скрипт batch_quantize.py.
     """
     tier = recipe.tier
-    folded = None
-    src = model_path
+    fold_pattern = None
     if recipe.ternary:
         name = label if label is not None else \
             ("ступень %d" % tier if tier is not None else "тернарный рецепт")
-        already_folded = check_ternary_source(
-            read_gguf_meta(model_path), name)
-        if not already_folded and not dry_run:
-            fd, folded = tempfile.mkstemp(prefix="mapex2-ternary-folded.",
-                                          suffix=".gguf")
-            os.close(fd)
-            os.unlink(folded)  # путь под фолд-файл создаёт gguf_hadamard_fold
-            src = folded
-            try:
-                fold_for_ternary(quantizer, model_path, folded, label=name)
-            except BaseException:
-                if folded is not None and os.path.isfile(folded):
-                    os.unlink(folded)
-                raise
+        meta = read_gguf_meta(model_path)
+        if not check_ternary_source(meta, name):
+            fold_pattern = ternary_fold_pattern(meta)
     fd, typefile = tempfile.mkstemp(
         prefix=("tier%d." % tier) if tier is not None else "tier.",
         suffix=".tensor-types.txt")
@@ -327,9 +276,12 @@ def quantize_with_recipe(recipe, model_path: str, out_path: str, quantizer: str,
         if dry_run:
             cmd.append("--dry-run")
         cmd += ["--tensor-type-file", typefile]
+        if fold_pattern is not None:
+            cmd += ["--fold=" + fold_pattern,
+                    "--fold-block-size", str(TQ_FOLD_BLOCK_SIZE)]
         if imatrix is not None:
             cmd += ["--imatrix", imatrix]
-        cmd += [src, out_path, BASE_TYPE]
+        cmd += [model_path, out_path, BASE_TYPE]
 
         name = label if label is not None else \
             ("ступень %d" % tier if tier is not None else "рецепт")
@@ -341,8 +293,6 @@ def quantize_with_recipe(recipe, model_path: str, out_path: str, quantizer: str,
         return run_quantize(cmd, dry_run)
     finally:
         os.unlink(typefile)
-        if folded is not None and os.path.isfile(folded):
-            os.unlink(folded)
 
 
 def main(argv=None) -> int:
@@ -357,7 +307,7 @@ def main(argv=None) -> int:
     print("arch: %s, S_min %s ГиБ, S_max %s ГиБ"
           % (model.arch, _gb(recipe.min_bytes), _gb(recipe.max_bytes)))
     print("рецепт ступени %d%s: оценка mapex2 %s ГиБ"
-          % (args.tier, " (тернарный, PTQ1_0 + WHT-фолдинг)"
+          % (args.tier, " (тернарный, PTQ1_0 + WHT-фолдинг на лету)"
              if recipe.ternary else "", _gb(recipe.estimated_bytes)))
     for key in sorted(recipe.assignment):
         print("  %-14s %-8s (%d тензоров)"

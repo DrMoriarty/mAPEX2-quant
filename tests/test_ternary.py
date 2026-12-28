@@ -8,7 +8,10 @@
 (б) раскладка вёдер тернарного рецепта по группам;
 (в) imatrix-требование PTQ1_0 (отказ без --imatrix до запуска);
 (г) проверка поддержки PTQ1_0 в бинарнике (dry-run с типом падает -> ступень
-    пропускается).
+    пропускается);
+(д) fold-on-quantize: несфолднутый источник квантизуется с флагами
+    --fold=<паттерн> --fold-block-size 512 (temp-файла фолда нет),
+    уже сфолднутый — без флагов фолдинга.
 """
 import os
 import stat
@@ -184,12 +187,17 @@ def test_ternary_with_imatrix_passes(tmp_path):
 
 # ------------------------------------------ уже сфолднутый источник (д) ----
 
-def _write_gguf(tmp_path, prism=None):
-    """Минимальный GGUF (без тензоров) с опциональными KV prism.hadamard.*."""
+def _write_gguf(tmp_path, prism=None, block_count=0, nextn=0):
+    """Минимальный GGUF (без тензоров) с опциональными KV prism.hadamard.*
+    и block_count/nextn (для fold-паттерна тернарного рецепта)."""
     from mapex2.gguf_meta import _import_gguf
     gguf = _import_gguf()
     p = tmp_path / "mini.gguf"
     w = gguf.GGUFWriter(str(p), arch="llama")
+    if block_count:
+        w.add_uint32("llama.block_count", block_count)
+    if nextn:
+        w.add_uint32("llama.nextn_predict_layers", nextn)
     if prism:
         for k, v in prism.items():
             if isinstance(v, str):
@@ -257,6 +265,47 @@ def test_check_ternary_source_mismatch_sign_mode_refuses():
 def test_check_ternary_source_not_folded():
     """Нет prism.hadamard.version — обычный путь (фолдинг)."""
     assert check_ternary_source(_ornith_like_model(), "T15") is False
+
+
+# ------------------------------------------ fold-on-quantize (д) ----
+
+def test_quantize_unfolded_adds_fold_flags(tmp_path, capsys):
+    """Несфолднутый источник: в команде llama-quantize есть
+    --fold=<паттерн экспертов> и --fold-block-size 512; исходник идёт
+    в команду напрямую — temp-файла фолда нет."""
+    p = _write_gguf(tmp_path, block_count=41, nextn=1)
+    quantizer = _make_quantizer(tmp_path, 'echo "quant size = 1.0 MiB"')
+    model = _ornith_like_model()
+    pattern = ternary_fold_pattern(model)
+    recipe = ternary_recipe(model, classify(model))
+    quantize_with_recipe(recipe, str(p), str(tmp_path / "out.gguf"),
+                         quantizer, dry_run=True)
+    out = capsys.readouterr().out
+    assert "--fold=%s" % pattern in out
+    assert "--fold-block-size %d" % TQ_FOLD_BLOCK_SIZE in out
+    # исходник квантизуется напрямую, двухшагового фолдинга нет
+    assert str(p) in out
+    assert "mapex2-ternary-folded" not in out
+    assert "gguf_hadamard_fold" not in out
+
+
+def test_quantize_folded_source_has_no_fold_flags(tmp_path, capsys):
+    """Уже сфолднутый источник (совпадающие параметры): флаги --fold/
+    --fold-block-size НЕ добавляются — бинарник отказывает при повторном
+    фолде, квантизуем как есть."""
+    p = _write_gguf(tmp_path, {
+        "prism.hadamard.version": 1,
+        "prism.hadamard.block_size": TQ_FOLD_BLOCK_SIZE,
+        "prism.hadamard.sign_mode": TQ_FOLD_SIGN_MODE,
+    })
+    quantizer = _make_quantizer(tmp_path, 'echo "quant size = 1.0 MiB"')
+    model = _ornith_like_model()
+    recipe = ternary_recipe(model, classify(model))
+    quantize_with_recipe(recipe, str(p), str(tmp_path / "out.gguf"),
+                         quantizer, dry_run=True)
+    out = capsys.readouterr().out
+    assert "--fold" not in out
+    assert "фолдинг пропущен" in out
 
 
 def test_quantize_dry_run_already_folded_skips_fold(tmp_path, capsys):
