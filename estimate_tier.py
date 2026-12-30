@@ -26,7 +26,7 @@ import sys
 from mapex2.fallback import has_fallback, physical_type
 from mapex2.gguf_meta import read_gguf_meta, quant_bytes
 from mapex2.groups import GROUP_ORDER, classify
-from mapex2.recipes import fit_recipe
+from mapex2.recipes import apply_default_router_override, fit_recipe
 from mapex2.tiers import GB, N_TIERS, compute_anchors
 
 # Метки «прочего» — тензоры вне квантизации остаются в исходном типе файла.
@@ -115,7 +115,10 @@ def main(argv=None) -> int:
         s_min = args.min_bytes
     if args.max_bytes is not None:
         s_max = args.max_bytes
+    # Дефолтный override роутера (ступени 9–14 — q8_0): таблица должна
+    # соответствовать фактически собираемому рецепту (quantize_tier.py).
     recipe = fit_recipe(model, s_min, s_max, tier=args.tier, cls=cls)
+    apply_default_router_override(recipe, cls)
 
     est = recipe.estimated_bytes
 

@@ -282,6 +282,66 @@ def apply_group_override(recipe: Recipe, group: str, ggml_type: str,
     return recipe
 
 
+# ---------------------------------------- дефолтный override роутера ----
+# Решение пользователя по замерам router-override-report.md (flint-v1.1):
+# на ступенях 9–14 роутер ffn_gate_inp.weight по умолчанию квантизуется в
+# q8_0 (tg +2.5…+3.8% на всех тирах 9–14 при KLD в пределах шума методики,
+# файл меньше на 0.046–0.079 ГиБ). Ступени 1–8 — пин роутера в исходном
+# типе (F32), как исторические лестницы; ступень 15 (тернарная) — рецепт
+# зафиксирован и валидирован с F32-роутером, не затрагивается. Явный
+# --override router=... пользователя всегда применяется ПОСЛЕ дефолта и
+# побеждает его.
+ROUTER_DEFAULT_TYPE = "q8_0"
+# Ступени с дефолтным override роутера: 9–14 (15 = TERNARY_TIER исключён).
+ROUTER_DEFAULT_TIERS = frozenset(range(9, TERNARY_TIER))
+
+
+def default_router_type(tier: int) -> Optional[str]:
+    """Дефолтный тип роутера ступени tier: q8_0 на ступенях 9–14,
+    None (пин в исходном типе) — на остальных."""
+    return ROUTER_DEFAULT_TYPE if tier in ROUTER_DEFAULT_TIERS else None
+
+
+def apply_default_router_override(recipe: Recipe, cls: Classification) -> Recipe:
+    """Дефолтное переопределение роутера рецепта шаблонной ступени.
+
+    Ступени 9–14: вёдра группы router -> q8_0 (apply_group_override).
+    Ступени 1–8 (пин), 15 (тернарный рецепт) и рецепты, у которых роутер
+    уже переопределён, возвращаются без изменений.
+    """
+    ty = default_router_type(recipe.tier or 0)
+    if ty is None or recipe.ternary:
+        return recipe
+    keys = [k for k in recipe.assignment if _bucket_group(k) == "router"]
+    if not keys or all(recipe.assignment[k] is not PINNED for k in keys):
+        return recipe  # роутера нет / уже переопределён — не трогаем
+    return apply_group_override(recipe, "router", ty, cls)
+
+
+def revert_group_override(recipe: Recipe, group: str,
+                          cls: Classification) -> Recipe:
+    """Вернуть вёдрам группы group исходный тип (пин, «как было»).
+
+    Обратное к apply_group_override: тип вёдер — PINNED, квантуемые члены
+    закрепляются в tensor-type-file по исходному ggml-типу (f32-роутеру
+    строки не нужны — он вне квантизации), unit_bytes/estimated_bytes
+    пересчитываются по исходным байтам. Используется фолбэком совместимости
+    с ванильной llama.cpp (quantize_tier.router_override_supported).
+    """
+    keys = [k for k in recipe.assignment if _bucket_group(k) == group]
+    if not keys:
+        raise ValueError("в рецепте нет вёдер группы %s" % group)
+    for k in keys:
+        recipe.assignment[k] = PINNED
+        for t in cls.buckets[k].tensors:
+            if t.quantizable:
+                recipe.pinned[t.name] = t.ggml_type
+        recipe.unit_bytes[k] = sum(t.n_bytes for t in cls.buckets[k].tensors)
+    recipe.estimated_bytes = (recipe.fixed_bytes + recipe.mtp_bytes
+                              + sum(recipe.unit_bytes.values()))
+    return recipe
+
+
 # ------------------------------------------------- тернарный Tier 15 ----
 # («ternary v2», проверен измерениями 2026-12-25: KLD 0.6707 ± 0.0038 при
 # размере 8.50 ГиБ против 0.8358 @ 8.498 ГиБ у шаблонного Tier 15).

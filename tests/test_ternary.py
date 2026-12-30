@@ -31,13 +31,15 @@ from quantize_tier import IMATRIX_REQUIRED_TYPES, check_imatrix, \
     check_ternary_source, quantize_with_recipe, ternary_supported
 
 # Референс-файл из задачи-исследования (Ornith-1.5-35B-A3B, 40 блоков + MTP):
-# ровно эти 6 правил, в этом порядке.
+# ровно эти 7 правил, в этом порядке (правило f32-пина роутера добавлено
+# задачей override роутера: до catch-all, иначе «.*» навязал бы роутеру Q4_K).
 REFERENCE_RULES = [
     (r"^blk\.40\.ffn_(gate|up|down)_exps\.weight", "ptq1_0"),
     (r"^blk\.40\..*", "q4_k"),
     (r"^blk\.([0-9]|[12][0-9]|3[0-9])\.ffn_down_exps\.weight", "iq2_xxs"),
     (r"ffn_(gate|up)_exps\.weight", "ptq1_0"),
     (r"ffn_down_exps\.weight", "ptq1_0"),
+    (r"ffn_gate_inp\.weight", "f32"),
     (r".*", "q4_k"),
 ]
 REFERENCE_FILE = "".join("%s=%s\n" % r for r in REFERENCE_RULES)
@@ -71,7 +73,7 @@ def _ornith_like_model(n_blocks=40, nextn=1, arch="qwen35moe"):
 # ------------------------------------------------------------ правила (а) ----
 
 def test_ternary_rules_exact_reference():
-    """40 базовых блоков + MTP blk.40: ровно 6 правил референс-рецепта
+    """40 базовых блоков + MTP blk.40: ровно 7 правил референс-рецепта
     (паттерны, типы, порядок)."""
     model = _ornith_like_model()
     assert ternary_rules(model) == REFERENCE_RULES
@@ -91,11 +93,13 @@ def test_tensor_type_file_dispatches_ternary():
 
 
 def test_ternary_rules_without_mtp():
-    """Без MTP/NextN-слоя правил MTP нет — остаются 4 правила базовых блоков."""
+    """Без MTP/NextN-слоя правил MTP нет — остаются 5 правил базовых блоков
+    (включая f32-пин роутера до catch-all)."""
     model = _ornith_like_model(nextn=0)
     rules = ternary_rules(model)
-    assert len(rules) == 4
+    assert len(rules) == 5
     assert all(not pat.startswith("^blk.40") for pat, _ in rules)
+    assert (r"ffn_gate_inp\.weight", "f32") in rules
     assert rules[-1] == (r".*", "q4_k")
 
 
@@ -145,9 +149,10 @@ def test_ternary_recipe_estimated_size():
         total += sum(quant_bytes(t.n_elements, ty)
                      for t in cls.buckets[key].tensors)
     for t in model.tensors:
-        if t.name in bucket_names:
+        if t.name in bucket_names and t.quantizable:
             continue
         if not t.quantizable:
+            # f32-роутер (в т.ч. вёдра router) — вне квантизации, исходные байты
             total += t.n_bytes
         elif "ffn_gate_exps" in t.name or "ffn_up_exps" in t.name \
                 or "ffn_down_exps" in t.name:

@@ -10,8 +10,8 @@ import sys
 
 from .gguf_meta import read_gguf_meta
 from .groups import classify
-from .recipes import (fit_recipe, recipe_to_dict,
-                      rules_file, tensor_type_file)
+from .recipes import (apply_default_router_override, fit_recipe,
+                      recipe_to_dict, rules_file, tensor_type_file)
 from .tiers import GB, N_TIERS, compute_anchors
 
 
@@ -66,6 +66,9 @@ def main(argv=None):
           (_gb(s_min), _gb(s_max)))
 
     recipe = fit_recipe(model, s_min, s_max, tier=args.tier, cls=cls)
+    # Дефолтный override роутера (ступени 9–14 — q8_0): предсказание
+    # соответствует фактически собираемому рецепту (quantize_tier.py).
+    apply_default_router_override(recipe, cls)
 
     print()
     print("рецепт ступени %d: оценка %s ГиБ" %
