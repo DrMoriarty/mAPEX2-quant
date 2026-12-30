@@ -27,6 +27,10 @@ turboquant). Итог — папка --out:
     kld.json                  измеренные KLD-значения по ступеням
     logs/TierN.kld.log        логи llama-perplexity
 
+«Имя модели» — basename исходного GGUF без .gguf, из которого срезаны
+хвостовые номер шарда (`-NNNNN-of-NNNNN`) и тег исходного кванта
+(bf16/f16/f32/fp16/fp32/bf32; см. mapex2.naming.clean_stem).
+
 Идемпотентность: прогоны длинные (десятки минут на ступень для 12B), поэтому
 повторный запуск досчитывает недостающее — уже существующий tier-файл не
 переквантизуется, ступень с готовым KLD в kld.json (или Mean KLD в логе) не
@@ -78,6 +82,7 @@ import sys
 from datetime import datetime
 
 from mapex2.gguf_meta import read_gguf_meta
+from mapex2.naming import clean_stem
 from mapex2.groups import classify
 from mapex2.tiers import GB, N_TIERS, TERNARY_TIER
 
@@ -496,7 +501,7 @@ def readme_only_mode(args) -> int:
         sys.exit("ошибка: папка вывода не найдена: %s" % args.out)
     stem = None
     if args.model:
-        stem = re.sub(r"\.gguf$", "", os.path.basename(args.model))
+        stem = clean_stem(re.sub(r"\.gguf$", "", os.path.basename(args.model)))
     files = find_tier_files(args.out, stem)
     std_files = find_std_files(args.out, stem)
     if not files and not std_files:
@@ -570,7 +575,7 @@ def main(argv=None) -> int:
     perplexity = (resolve_binary(args.bin, "llama-perplexity")
                   if args.kld is not None else None)
 
-    stem = re.sub(r"\.gguf$", "", os.path.basename(args.model))
+    stem = clean_stem(re.sub(r"\.gguf$", "", os.path.basename(args.model)))
     if args.out is None:
         args.out = os.path.join(os.path.dirname(os.path.abspath(args.model)),
                                 stem + "-tiers")

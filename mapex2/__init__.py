@@ -10,6 +10,7 @@ CLI:
 from .fallback import has_fallback, physical_type, tensor_bytes
 from .gguf_meta import GgufModel, TensorInfo, read_gguf_meta, quant_bytes
 from .groups import Classification, classify, group_of, SEVERITY_CHAIN
+from .naming import clean_stem
 from .tiers import (GB, N_TIERS, TERNARY_TIER, compute_anchors,
                     ladder_targets, model_type_bytes, target_bytes, tier_table)
 from .recipes import (Recipe, build_all_tiers, fit_recipe, recipe_to_dict,
@@ -22,6 +23,7 @@ __all__ = [
     "GgufModel", "TensorInfo", "read_gguf_meta", "quant_bytes",
     "has_fallback", "physical_type", "tensor_bytes",
     "Classification", "classify", "group_of", "SEVERITY_CHAIN",
+    "clean_stem",
     "GB", "N_TIERS", "TERNARY_TIER", "compute_anchors", "ladder_targets",
     "model_type_bytes", "target_bytes", "tier_table",
     "Recipe", "build_all_tiers", "fit_recipe", "recipe_to_dict",

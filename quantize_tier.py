@@ -68,6 +68,7 @@ import sys
 import tempfile
 
 from mapex2.gguf_meta import read_gguf_meta
+from mapex2.naming import clean_stem
 from mapex2.groups import classify
 from mapex2.recipes import (TQ_FOLD_BLOCK_SIZE, TQ_FOLD_SIGN_MODE, TQ_TYPE,
                             ROUTER_DEFAULT_TYPE, _anchored,
@@ -491,7 +492,7 @@ def main(argv=None) -> int:
     if args.output is not None:
         out_path = args.output
     else:
-        stem = re.sub(r"\.gguf$", "", args.model)
+        stem = clean_stem(re.sub(r"\.gguf$", "", args.model))
         out_path = "%s.t%d.gguf" % (stem, args.tier)
 
     captured = quantize_with_recipe(recipe, args.model, out_path, quantizer,
