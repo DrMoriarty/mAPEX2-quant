@@ -14,3 +14,4 @@
 .drcode/architecture/*.state.json
 __pycache__
 .venv
+.drcode/mcp-servers/

@@ -54,9 +54,10 @@ iq1_s`. Юнит деградирует по этой цепочке строг�
 | `exps_gu` | `blk.N.ffn_{gate,up}_exps.weight` |
 | `exps_d` | `blk.N.ffn_down_exps.weight` |
 | `shexp` | `blk.N.ffn_{gate,up,down}_shexp.weight` |
+| `router` | `blk.N.ffn_gate_inp.weight` (F32; по умолчанию вне квантизации, тип задаётся явно: `--override router=bf16`/`q8_0`) |
 | `embed` | `token_embd.weight` + `output.weight` |
 
-Всё прочее (роутер, нормы, `ssm_conv1d`, `ssm_a/dt`) — F32, не квантуется.
+Всё прочее (нормы, `ssm_conv1d`, `ssm_a/dt`) — F32, не квантуется.
 MTP/NextN-слой (`<arch>.nextn_predict_layers`) — вне вёдер, его квантуемый
 вес квантуется по политике ступени: bf16 (исходный тип, pinned) до T6,
 q6_k на T7–11, q4_k на T12–14, T15 — тернарный рецепт (эксперты MTP
@@ -122,6 +123,12 @@ python3 quantize_tier.py ... --tier 5 --dry-run
 
 Флаги: `--tier N` (1..15, обязателен), `--imatrix FILE`, `--output PATH`
 (по умолчанию `<модель>.t<N>.gguf` рядом с исходником), `--dry-run`,
+`--override GROUP=TYPE` (повторяемый: сменить тип всех вёдер группы
+  `attn`/`exps_gu`/`exps_d`/`shexp`/`router`/`embed`, например `--override
+  shexp=iq4_xs` — вариант тира с лёгкими shared-экспертами или
+  `--override router=bf16` — роутер ffn_gate_inp из F32 в bf16 (fallback
+  q8_0) ради tg-скорости; оценка размера пересчитывается, инварианты шаблона
+  осознанно не проверяются),
 `--bin DIR` (каталог с `llama-quantize`; приоритет: флаг → env
   `MAPEX2_BIN_DIR` → PATH). Скрипт печатает рецепт ступени (вёдра и типы),
 запускает

@@ -7,10 +7,16 @@
   exps_gu — gate/up экспертов (самая тяжёлая часть MoE)
   exps_d  — down экспертов
   shexp   — shared expert
+  router  — роутер ffn_gate_inp (F32; по умолчанию вне квантизации, тип
+            задаётся явно: --override router=bf16/q8_0)
   embed   — token embedding + lm_head (в рецептах всегда одним типом)
 
-Всё прочее (роутер, нормы, ssm_conv1d, ssm_a/dt) — F32, не квантуется,
-вне модели. MTP/NextN-слой (число слоёв — ``<arch>.nextn_predict_layers``)
+Роутер выделяет вёдра из F32-тензоров ffn_gate_inp: по умолчанию он
+остаётся в исходном типе (шаблон не назначает ему тип), квантизация — только
+явным переопределением (--override router=bf16/q8_0). Всё прочее (нормы,
+ssm_conv1d, ssm_a/dt) — F32, не квантуется, вне модели.
+
+MTP/NextN-слой (число слоёв — ``<arch>.nextn_predict_layers``)
 тоже вне вёдер: его квантуемый вес квантуется по политике ступени
 (mapex2/recipes.py, MTP_POLICY_TYPES): bf16 (исходный тип, pinned) до T6,
 q6_k с T7, q4_k с T12, тир 15 — тернарный рецепт.
@@ -37,9 +43,10 @@ GROUP_PATTERNS = [
     ("exps_gu", re.compile(r"blk\.(\d+)\.ffn_(?:gate|up)_exps\.weight$")),
     ("exps_d",  re.compile(r"blk\.(\d+)\.ffn_down_exps\.weight$")),
     ("shexp",   re.compile(r"blk\.(\d+)\.ffn_(?:gate|up|down)_shexp\.weight$")),
+    ("router",  re.compile(r"blk\.(\d+)\.ffn_gate_inp\.weight$")),
     ("embed",   re.compile(r"(?:token_embd|output)\.weight$")),
 ]
-GROUP_ORDER = ("attn", "exps_gu", "exps_d", "shexp", "embed")
+GROUP_ORDER = ("attn", "exps_gu", "exps_d", "shexp", "router", "embed")
 
 BUCKET_HEAD_FRAC = 0.2   # голова экспертов: первые 20% блоков (40 -> 8)
 MIN_SPLIT_BLOCKS = 4     # группы меньше 4 блоков не делятся на вёдра
@@ -51,6 +58,8 @@ SEVERITY_CHAIN = [
     "iq3_xxs", "q2_k", "iq2_xs", "iq2_xxs", "iq1_m", "iq1_s",
 ]
 SEVERITY_RANK = {
+    # bf16 — только как явный тип роутера (--override router=bf16), выше q8_0
+    "bf16": -1,
     "q8_0": 0, "q6_k": 1, "q5_k": 2, "q4_k": 3, "iq4_nl": 3, "iq4_xs": 3,
     "iq3_s": 4, "q3_k": 5, "iq3_xxs": 6, "q2_k": 7, "iq2_xs": 8,
     "iq2_xxs": 9, "iq1_m": 10, "iq1_s": 11,
@@ -113,7 +122,7 @@ def classify(model: GgufModel) -> Classification:
     members: Dict[str, List[TensorInfo]] = {g: [] for g in GROUP_ORDER}
     fixed: List[TensorInfo] = []
     for t in model.tensors:
-        if t.block in mtp or not t.quantizable:
+        if t.block in mtp or not t.quantizable and group_of(t.name) != "router":
             fixed.append(t)
             continue
         g = group_of(t.name)
@@ -151,6 +160,7 @@ def classify(model: GgufModel) -> Classification:
         add("attn", "attn", attn)
 
     add("shexp", "shexp", members["shexp"])
+    add("router", "router", members["router"])
     add("embed", "embed", members["embed"])
 
     bucket_names = {t.name for b in buckets.values() for t in b.tensors}

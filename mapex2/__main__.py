@@ -80,7 +80,8 @@ def main(argv=None):
         g = cls.buckets[key].group
         group_bytes[g] = group_bytes.get(g, 0) + n
         print("%-14s %-8s %-9s %10d %8d" %
-              (key, g, ty, n, len(recipe.buckets[key])))
+              (key, g, ty if ty is not None else "pinned", n,
+               len(recipe.buckets[key])))
     n_fixed = len(cls.fixed) - len(recipe.mtp)
     print("%-14s %-8s %-9s %10d %8d" %
           ("(fixed)", "-", "F32/иное", recipe.fixed_bytes, n_fixed))

@@ -69,6 +69,10 @@ def type_distribution(model, recipe, cls) -> list:
     dist = {}
     for key, ty in recipe.assignment.items():
         for t in cls.buckets[key].tensors:
+            if ty is None:
+                # ведро в исходном типе (роутер по умолчанию)
+                dist[t.ggml_type] = dist.get(t.ggml_type, 0) + t.n_bytes
+                continue
             pty = physical_type(model.arch, t.name, ty)
             dist[pty] = dist.get(pty, 0) + quant_bytes(t.n_elements, pty)
     for t in cls.fixed:

@@ -42,6 +42,7 @@ GROUP_RULE_BODY = {
     "exps_gu": r"ffn_(?:gate|up)_exps\.weight",
     "exps_d":  r"ffn_down_exps\.weight",
     "shexp":   r"ffn_(?:gate|up|down)_shexp\.weight",
+    "router":  r"ffn_gate_inp\.weight",
     "embed":   r"(?:token_embd|output)\.weight",
 }
 
@@ -121,8 +122,12 @@ _TEMPLATE_KEY_OF_BUCKET = {
     "attn:edge": "attn_edge", "attn:mid": "attn_mid", "attn": "attn_mid",
     "exps_gu:head": "gu_head", "exps_gu:tail": "gu_tail", "exps_gu": "gu_tail",
     "exps_d:head": "d_head", "exps_d:tail": "d_tail", "exps_d": "d_tail",
-    "shexp": "shexp", "embed": "embed",
+    "shexp": "shexp", "router": "router", "embed": "embed",
 }
+
+# Сентинел типа вёдра: «остаётся в исходном типе» (роутер по умолчанию —
+# F32 вне квантизации; тип задаётся только явно, --override router=...).
+PINNED = None
 
 
 @dataclass
@@ -182,7 +187,8 @@ def template_assignment(tier: int, keys: List[str]) -> Dict[str, str]:
     out = {}
     for key in keys:
         tkey = _TEMPLATE_KEY_OF_BUCKET[key]
-        out[key] = tmpl.get(tkey, MAX_TYPE)
+        out[key] = tmpl.get(tkey, PINNED if key.startswith("router")
+                            else MAX_TYPE)
     return out
 
 
@@ -227,8 +233,18 @@ def fit_recipe(model: GgufModel, min_bytes: int, max_bytes: int, tier: int,
             # деградировал бы их (fixed_bytes уже учтён по фактическим байтам).
             pinned[t.name] = t.ggml_type
             fixed_bytes += t.n_bytes
-    unit_bytes_map = {k: unit_type_bytes(cls, k, ty)
-                      for k, ty in assignment.items()}
+    unit_bytes_map = {}
+    for k, ty in assignment.items():
+        if ty is PINNED:
+            # Ведро в исходном типе (роутер по умолчанию): байты — исходные;
+            # квантуемые члены закрепляются в tensor-type-file (иначе
+            # позиционный q8_0 деградировал бы их), f32 — строк не нужно.
+            for t in cls.buckets[k].tensors:
+                if t.quantizable:
+                    pinned[t.name] = t.ggml_type
+            unit_bytes_map[k] = sum(t.n_bytes for t in cls.buckets[k].tensors)
+        else:
+            unit_bytes_map[k] = unit_type_bytes(cls, k, ty)
     buckets = {k: [t.name for t in cls.buckets[k].tensors]
                for k in cls.buckets}
     return Recipe(tier=tier, min_bytes=min_bytes, max_bytes=max_bytes,
@@ -238,6 +254,32 @@ def fit_recipe(model: GgufModel, min_bytes: int, max_bytes: int, tier: int,
                   estimated_bytes=fixed_bytes + mtp_bytes
                   + sum(unit_bytes_map.values()),
                   buckets=buckets, pinned=pinned)
+
+
+def apply_group_override(recipe: Recipe, group: str, ggml_type: str,
+                         cls: Classification) -> Recipe:
+    """Переопределить тип всех вёдер группы group (attn/exps_gu/exps_d/shexp/router/embed).
+
+    Осознанный выход за шаблон ступени (например, shexp=iq4_xs или
+    router=bf16 ради tg-трафика).
+    unit_bytes и estimated_bytes пересчитываются по блочной структуре нового
+    типа (с учётом fallback'а llama-quantize). Инварианты шаблона не
+    проверяются: override может их нарушать намеренно.
+    """
+    if ggml_type not in SEVERITY_RANK:
+        raise ValueError("неизвестный ggml-тип: %s" % ggml_type)
+    keys = [k for k in recipe.assignment if _bucket_group(k) == group]
+    if not keys:
+        raise ValueError("в рецепте нет вёдер группы %s" % group)
+    for k in keys:
+        if recipe.assignment.get(k) is PINNED:
+            for t in cls.buckets[k].tensors:
+                recipe.pinned.pop(t.name, None)
+        recipe.assignment[k] = ggml_type
+        recipe.unit_bytes[k] = unit_type_bytes(cls, k, ggml_type)
+    recipe.estimated_bytes = (recipe.fixed_bytes + recipe.mtp_bytes
+                              + sum(recipe.unit_bytes.values()))
+    return recipe
 
 
 # ------------------------------------------------- тернарный Tier 15 ----
@@ -319,6 +361,9 @@ def ternary_rules(model: GgufModel) -> List[tuple]:
                       % _blocks_class(model.base_block_count), TQ_D_TYPE))
     rules.append((r"ffn_(gate|up)_exps\.weight", TQ_TYPE))
     rules.append((r"ffn_down_exps\.weight", TQ_TYPE))
+    # роутер не квантизуется тернарным рецептом: правило до catch-all
+    # (иначе catch-all «.*» навязал бы ему Q4_K)
+    rules.append((r"ffn_gate_inp\.weight", "f32"))
     rules.append((r".*", TQ_ATTN_TYPE))
     return rules
 
@@ -341,6 +386,9 @@ def ternary_recipe(model: GgufModel, cls: Optional[Classification] = None,
         cls = classify(model)
     assignment = {}
     for key, bucket in cls.buckets.items():
+        if bucket.group == "router":
+            # роутер в тернарном рецепте не квантизуется (исходный F32)
+            continue
         assignment[key] = (TQ_TYPE if bucket.group == "exps_gu" else
                            TQ_D_TYPE if bucket.group == "exps_d" else
                            TQ_ATTN_TYPE)
@@ -350,7 +398,7 @@ def ternary_recipe(model: GgufModel, cls: Optional[Classification] = None,
     expert_re = re.compile(r"ffn_(?:gate|up|down)_exps\.weight$")
     other_bytes = 0
     for t in model.tensors:
-        if t.name in bucket_names:
+        if t.name in bucket_names and t.quantizable:
             continue
         if not t.quantizable:
             other_bytes += t.n_bytes
@@ -479,6 +527,10 @@ def tensor_type_file(recipe: Recipe) -> str:
         lines.append("%s=%s" % (_anchored(name), ty))
     for key in sorted(recipe.buckets):
         ty = recipe.assignment[key]
+        if ty is PINNED:
+            # ведро в исходном типе: квантуемые члены уже в recipe.pinned,
+            # f32-членам (роутер) строки не нужны
+            continue
         for name in sorted(recipe.buckets[key]):
             lines.append("%s=%s" % (_anchored(name), ty))
     return "\n".join(lines) + "\n"
@@ -511,6 +563,8 @@ def rules_file(recipe: Recipe, variants_dir: str = ".") -> str:
     specific, generic = [], []
     for key in sorted(recipe.buckets):
         ty = recipe.assignment[key]
+        if ty is PINNED:
+            continue  # пин в исходном типе: в variants-замере не участвует
         body = GROUP_RULE_BODY[_bucket_group(key)]
         blocks = blocks_of(key)
         if key.endswith(":head") or key == "attn:edge":
@@ -542,4 +596,6 @@ def _bucket_group(key: str) -> str:
         return "attn"
     if key.startswith("shexp"):
         return "shexp"
+    if key.startswith("router"):
+        return "router"
     return "embed"

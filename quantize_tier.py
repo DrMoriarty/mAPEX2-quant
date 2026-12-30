@@ -51,7 +51,7 @@ import tempfile
 from mapex2.gguf_meta import read_gguf_meta
 from mapex2.groups import classify
 from mapex2.recipes import (TQ_FOLD_BLOCK_SIZE, TQ_FOLD_SIGN_MODE, TQ_TYPE,
-                            fit_recipe, ternary_recipe,
+                            apply_group_override, fit_recipe, ternary_recipe,
                             ternary_fold_pattern, tensor_type_file)
 from mapex2.tiers import GB, N_TIERS, TERNARY_TIER, compute_anchors
 
@@ -90,6 +90,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--output", default=None,
                     help="путь результата (по умолчанию <модель>.t<N>.gguf "
                          "рядом с исходником; при --dry-run не создаётся)")
+    ap.add_argument("--override", action="append", default=[],
+                    metavar="GROUP=TYPE",
+                    help="переопределить тип группы вёдер ступени "
+                         "(attn/exps_gu/exps_d/shexp/router/embed), например "
+                         "--override shexp=iq4_xs или --override router=bf16 "
+                         "(квантизация роутера ffn_gate_inp; fallback q8_0); "
+                         "флаг можно повторять")
     ap.add_argument("--dry-run", action="store_true",
                     help="передать --dry-run в llama-quantize: только расчёт "
                          "размера, без создания файла")
@@ -303,6 +310,16 @@ def main(argv=None) -> int:
     quantizer = resolve_binary(args.bin, "llama-quantize")
 
     model, cls, recipe = prepare_recipe(args.model, args.tier)
+
+    for ov in args.override:
+        group, _, ty = ov.partition("=")
+        if not ty:
+            sys.exit("ошибка: --override ожидает GROUP=TYPE, получено %r" % ov)
+        try:
+            apply_group_override(recipe, group.strip(), ty.strip(), cls)
+        except ValueError as e:
+            sys.exit("ошибка: --override %s: %s" % (ov, e))
+        print("override: группа %s -> %s" % (group.strip(), ty.strip()))
 
     print("модель: %s" % args.model)
     print("arch: %s, S_min %s ГиБ, S_max %s ГиБ"

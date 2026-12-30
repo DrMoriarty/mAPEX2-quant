@@ -30,9 +30,10 @@ from mapex2 import (GB, N_TIERS, SEVERITY_CHAIN, classify, compute_anchors,
                     target_bytes, tensor_type_file)
 from mapex2.groups import (ATTN_BUCKETS, EXPERT_BUCKETS, INVARIANT_PAIRS,
                            SEVERITY_RANK)
-from mapex2.recipes import (TIER_TEMPLATES, build_all_tiers,
-                            check_monotonicity, template_assignment,
-                            ternary_recipe)
+from mapex2.recipes import (TIER_TEMPLATES, apply_group_override,
+                            build_all_tiers, check_monotonicity,
+                            template_assignment, ternary_recipe,
+                            ternary_rules)
 from mapex2.tiers import model_type_bytes
 
 import functools
@@ -57,10 +58,12 @@ def test_group_patterns_first_match_wins():
     assert group_of("blk.7.ffn_up_exps.weight") == "exps_gu"
     assert group_of("blk.7.ffn_down_exps.weight") == "exps_d"
     assert group_of("blk.7.ffn_gate_shexp.weight") == "shexp"
+    assert group_of("blk.0.ffn_gate_inp.weight") == "router"
+    # ffn_gate_inp_shexp — не роутер-вёдра (мелкий тензор вне групп)
+    assert group_of("blk.0.ffn_gate_inp_shexp.weight") is None
     assert group_of("token_embd.weight") == "embed"
     assert group_of("output.weight") == "embed"
-    # вне групп: роутер, нормы, ssm_conv1d, ssm_a/dt, MTP-веса
-    assert group_of("blk.0.ffn_gate_inp.weight") is None
+    # вне групп: нормы, ssm_conv1d, ssm_a/dt, MTP-веса
     assert group_of("blk.0.attn_norm.weight") is None
     assert group_of("blk.0.ssm_conv1d.weight") is None
     assert group_of("blk.0.ssm_a.weight") is None
@@ -105,6 +108,10 @@ def test_buckets_head_edge_split():
     assert cls.buckets["embed"].tensors[0].name == "token_embd.weight"
     assert len(cls.buckets["shexp"].tensors) == 39
     assert "exps_d:head" in cls.buckets and "exps_d:tail" in cls.buckets
+    # роутер — своё ведро целиком, включая F32-тензоры
+    router = cls.buckets["router"]
+    assert len(router.tensors) == 39
+    assert all(t.ggml_type == "f32" for t in router.tensors)
 
 
 def test_buckets_small_group_not_split():
@@ -438,7 +445,9 @@ def test_recipe_tier1_is_all_q8_0():
     cls = classify(model)
     mn, mx = compute_anchors(model, cls)
     r = fit_recipe(model, mn, mx, tier=1, cls=cls)
-    assert set(r.assignment.values()) == {"q8_0"}
+    # роутер по умолчанию пиннут в исходном типе (F32), остальное q8_0
+    assert {v for v in r.assignment.values() if v is not None} == {"q8_0"}
+    assert r.assignment["router"] is None
     assert r.estimated_bytes == mx
 
 
@@ -569,6 +578,11 @@ def test_recipe_size_estimation_matches_sum():
     per_unit = sum(r.unit_bytes.values())
     assert r.estimated_bytes == r.fixed_bytes + per_unit
     for key, ty in r.assignment.items():
+        if ty is None:
+            # ведро-пин (роутер): байты — исходные
+            assert r.unit_bytes[key] == sum(t.n_bytes
+                                            for t in cls.buckets[key].tensors)
+            continue
         assert r.unit_bytes[key] == sum(qb(t.n_elements, ty)
                                         for t in cls.buckets[key].tensors)
 
@@ -582,7 +596,9 @@ def test_tensor_type_file_lines():
     mn, mx = compute_anchors(model, cls)
     r = fit_recipe(model, mn, mx, tier=6, cls=cls)
     lines = tensor_type_file(r).strip().splitlines()
-    quantized = {t.name for b in cls.buckets.values() for t in b.tensors}
+    quantized = {t.name for key, ty in r.assignment.items()
+                 if ty is not None for t in cls.buckets[key].tensors}
+    quantized |= set(r.pinned)
     seen = {}
     for line in lines:
         pat, ty = line.split("=", 1)
@@ -593,6 +609,16 @@ def test_tensor_type_file_lines():
         seen[cand[0]] = ty
     assert set(seen) == quantized
     for key, ty in r.assignment.items():
+        if ty is None:
+            # роутер-пин: f32-членам строк нет, квантуемые — с исходным типом
+            for name in r.buckets[key]:
+                t = next(t for t in cls.buckets[key].tensors
+                         if t.name == name)
+                if t.quantizable:
+                    assert seen[name] == t.ggml_type
+                else:
+                    assert name not in seen
+            continue
         for name in r.buckets[key]:
             assert seen[name] == ty
 
@@ -607,8 +633,13 @@ def test_rules_file_first_match_wins():
     for line in rules_file(r, "/store").strip().splitlines():
         pat, path = line.split()
         rules.append((re.compile(pat), path.rsplit("/", 1)[-1][:-5]))
-    # каждое квантуемое ведро покрывается ровно тем типом, что назначен
+    # каждое квантуемое ведро покрывается ровно тем типом, что назначен;
+    # ведро-пин (роутер) в variants-замере не участвует
     for key, ty in r.assignment.items():
+        if ty is None:
+            for name in r.buckets[key]:
+                assert not any(rx.fullmatch(name) for rx, _ in rules), name
+            continue
         for name in r.buckets[key]:
             for rx, t in rules:
                 if rx.fullmatch(name):
@@ -677,3 +708,54 @@ def test_cli_synthetic_model(tmp_path):
         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     assert out1.returncode == 0
     assert "q8_0" in out1.stdout
+
+
+# ---------------------------------------------------------------- роутер ----
+
+def test_router_pinned_by_default():
+    """Роутер ffn_gate_inp по умолчанию вне квантизации: тип-пин (None),
+    байты вёдер — исходные, строк в tensor-type-file нет."""
+    model = _synthetic_model(n_blocks=8)
+    cls = classify(model)
+    mn, mx = compute_anchors(model, cls)
+    r = fit_recipe(model, mn, mx, tier=12, cls=cls)
+    assert r.assignment["router"] is None
+    assert r.unit_bytes["router"] == sum(t.n_bytes
+                                         for t in cls.buckets["router"].tensors)
+    assert not any("ffn_gate_inp" in l
+                   for l in tensor_type_file(r).splitlines())
+
+
+def test_router_override_bf16_q8_0():
+    """--override router=bf16|q8_0: тип вёдер, анкоренные строки в
+    tensor-type-file, размер пересчитывается (bf16 < q8_0 < пин)."""
+    model = _synthetic_model(n_blocks=8)
+    cls = classify(model)
+    mn, mx = compute_anchors(model, cls)
+    base = fit_recipe(model, mn, mx, tier=12, cls=cls)
+    sizes = {}
+    for ty in ("bf16", "q8_0"):
+        r = fit_recipe(model, mn, mx, tier=12, cls=cls)
+        apply_group_override(r, "router", ty, cls)
+        assert r.assignment["router"] == ty
+        lines = [l for l in tensor_type_file(r).strip().splitlines()
+                 if "ffn_gate_inp" in l]
+        assert len(lines) == 8
+        assert all(l.endswith("=" + ty) for l in lines)
+        sizes[ty] = r.estimated_bytes
+    # q8_0 (~1.06 байта/эл.) плотнее bf16 (2 байта/эл.), оба меньше пина F32
+    assert sizes["q8_0"] < sizes["bf16"] < base.estimated_bytes
+
+
+def test_ternary_router_stays_f32():
+    """Тернарный рецепт не квантизует роутер: ведро без типа, явное правило
+    f32 до catch-all (иначе «.*» навязал бы роутеру Q4_K)."""
+    import re
+    model = _synthetic_model(n_blocks=8)
+    cls = classify(model)
+    r = ternary_recipe(model, cls)
+    assert "router" not in r.assignment
+    # первый совпавший паттерн выигрывает (llama-quantize regex_search)
+    hit = next(ty for pat, ty in ternary_rules(model)
+               if re.search(pat, "blk.0.ffn_gate_inp.weight"))
+    assert hit == "f32"

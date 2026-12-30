@@ -219,7 +219,7 @@ def run_kld(perplexity: str, tier_file: str, base_kld: str, dataset: str,
             log_path: str):
     """Прогон KLD ступени по методике AGENTS.md; возвращает (kld, kld_unc, ppl)."""
     cmd = [perplexity, "-m", tier_file, "-f", dataset,
-           "--kl-divergence", "--kl-divergence-base", base_kld, "-ngl", "99"]
+           "--kl-divergence", "--kl-divergence-base", base_kld, "-ngl", "99", "--ctx-size", "2048"]
     print("[%s] запуск KLD: %s" % (_now(), " ".join(cmd)))
     sys.stdout.flush()
     with open(log_path, "w") as log:
