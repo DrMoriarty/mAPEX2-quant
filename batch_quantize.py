@@ -497,6 +497,17 @@ def find_std_files(out_dir: str, stem: str = None):
 
 def readme_only_mode(args) -> int:
     """Пересборка README.md/графика из готовой папки, без квантизации."""
+    if args.out is None:
+        if args.model:
+            stem = clean_stem(
+                re.sub(r"\.gguf$", "", os.path.basename(args.model)))
+            args.out = os.path.join(
+                os.path.dirname(os.path.abspath(args.model)),
+                stem + "-tiers")
+        else:
+            sys.exit("ошибка: в режиме --readme-only укажите папку "
+                     "результата: --out DIR (в обычном режиме дефолт — "
+                     "<модель>-tiers рядом с исходным GGUF)")
     if not os.path.isdir(args.out):
         sys.exit("ошибка: папка вывода не найдена: %s" % args.out)
     stem = None
